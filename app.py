@@ -3,12 +3,15 @@ import pandas as pd
 import numpy as np
 from typing import Tuple, Dict, Any
 import json
+import sys
+import os
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+
+# Add models directory to path
+sys.path.append(os.path.join(os.path.dirname(__file__), 'models'))
 
 from data_loader import load_dataframes, load_csv_from_zip
-from plm_scorer import PLMScorer
-from router import BudgetedRouter
-from prompt_generator import generate_llm_prompts
-from metrics import calculate_metrics
+from models.traditional import extract_traditional_features, TraditionalMatcher
 
 # Default priors
 DEFAULT_PRIORS = {
@@ -34,62 +37,160 @@ def process_matching(
     Returns: (triage_summary, metrics_table, escalated_pairs_preview, prompts_preview)
     """
     try:
-        # 1. Load data
-        df = load_csv_from_zip(file.name)
+        # 1. Load data from zip file
+        dataframes = load_csv_from_zip(file.name)
+        beer_train, beer_test, beer_valid = load_dataframes(dataframes)
+
+        # For demo, we'll process validation set
+        df = beer_valid
         has_labels = 'label' in df.columns
 
-        # 2. Initialize scorer and compute match probabilities
-        scorer = PLMScorer()
-        df['match_prob'] = scorer.score_pairs(df)
+        # 2. Extract traditional features
+        features_df = extract_traditional_features(df)
 
-        # 3. Build priors dictionary
-        priors = {
-            "Traditional": {"cost": trad_cost, "acc": trad_acc},
-            "PLM": {"cost": plm_cost, "acc": plm_acc},
-            "LLM": {"cost": llm_cost, "acc": llm_acc},
-            "Human": {"cost": human_cost, "acc": human_acc}
+        # 3. Initialize traditional matcher and compute match probabilities
+        matcher = TraditionalMatcher(threshold=0.5)
+        match_probs = matcher.predict_proba(features_df)
+        predictions = matcher.predict(features_df)
+
+        # Add predictions to dataframe
+        df['match_prob'] = match_probs
+        df['prediction'] = predictions
+
+        # 4. Apply dual-threshold routing
+        n_total = len(df)
+        accepted = (match_probs >= tau_high).sum()
+        rejected = (match_probs <= tau_low).sum()
+        escalated = ((match_probs > tau_low) & (match_probs < tau_high)).sum()
+
+        # Calculate costs
+        cost_traditional = n_total * trad_cost
+        escalated_cost = escalated * (llm_cost if escalate_to == "LLM" else human_cost)
+        total_cost = cost_traditional + escalated_cost
+
+        # Budget enforcement
+        budget_exceeded = False
+        if total_cost > budget:
+            # Reduce escalation to fit budget
+            available_for_escalation = budget - cost_traditional
+            max_escalate = int(available_for_escalation / (llm_cost if escalate_to == "LLM" else human_cost))
+
+            # Select top uncertain pairs
+            escalate_mask = (match_probs > tau_low) & (match_probs < tau_high)
+            escalate_indices = np.where(escalate_mask)[0]
+
+            if len(escalate_indices) > max_escalate:
+                # Rank by uncertainty (distance from 0.5)
+                uncertainties = 1 - np.abs(match_probs[escalate_indices] - 0.5)
+                top_uncertain = escalate_indices[np.argsort(-uncertainties)[:max_escalate]]
+                escalated = max_escalate
+                budget_exceeded = True
+
+            total_cost = budget
+
+        # 5. Build results dictionary for display
+        results = {
+            'total_pairs': n_total,
+            'n_accept': int(accepted),
+            'n_reject': int(rejected),
+            'n_escalate': int(escalated),
+            'budget_total': budget,
+            'budget_used': int(total_cost),
+            'budget_exceeded': budget_exceeded,
+            'escalate_to': escalate_to,
+            'cost_traditional': int(cost_traditional),
+            'cost_escalation': int(escalated_cost),
         }
 
-        # 4. Route with budget constraints
-        router = BudgetedRouter(budget, priors)
-        results = router.route(
-            df,
-            tau_high=tau_high,
-            tau_low=tau_low,
-            escalate_to=escalate_to
-        )
+        # Save results to JSON
+        results_json = {
+            'metadata': results,
+            'predictions': predictions.tolist(),
+            'probabilities': match_probs.tolist(),
+            'features': features_df.drop(columns=['label'], errors='ignore').to_dict('records')
+        }
 
-        # 5. Generate triage summary
+        json_path = 'D:/Research/data/beer_data/traditional_results.json'
+        with open(json_path, 'w') as f:
+            json.dump(results_json, f, indent=2)
+
+        # 6. Generate triage summary
         triage_summary = _format_triage_summary(results)
 
-        # 6. Calculate metrics if labels available
+        # 7. Calculate metrics if labels available
         metrics_table = ""
         if has_labels:
-            metrics = calculate_metrics(df, results, has_labels)
+            y_true = features_df['label'].values
+            y_pred = predictions
+
+            metrics = {
+                'Accuracy': accuracy_score(y_true, y_pred),
+                'Precision': precision_score(y_true, y_pred, zero_division=0),
+                'Recall': recall_score(y_true, y_pred, zero_division=0),
+                'F1-Score': f1_score(y_true, y_pred, zero_division=0),
+                'Total Pairs': len(y_true),
+                'True Matches': int(y_true.sum()),
+                'Predicted Matches': int(y_pred.sum()),
+            }
             metrics_table = _format_metrics(metrics)
         else:
             metrics_table = "No labels provided - metrics unavailable"
 
-        # 7. Preview escalated pairs
-        escalated_df = results['escalated_df']
+        # 8. Preview escalated pairs
+        escalate_mask = (match_probs > tau_low) & (match_probs < tau_high)
+        escalated_df = df[escalate_mask].copy()
+        escalated_df['match_prob'] = match_probs[escalate_mask]
+
         if len(escalated_df) > 0:
-            preview = escalated_df.head(10).to_html(index=False)
+            # Show top 10 most uncertain
+            escalated_df['uncertainty'] = 1 - np.abs(escalated_df['match_prob'] - 0.5)
+            escalated_df = escalated_df.sort_values('uncertainty', ascending=False).head(10)
+
+            preview_df = escalated_df[['Beer_Name_l', 'Beer_Name_r', 'Brew_Factory_Name_l',
+                                       'Brew_Factory_Name_r', 'match_prob']].copy()
+            preview = preview_df.to_html(index=False)
         else:
             preview = "No pairs escalated"
 
-        # 8. Generate LLM prompts for escalated pairs
-        prompts_preview = ""
-        if len(escalated_df) > 0:
-            prompts = generate_llm_prompts(escalated_df)
-            prompts_preview = prompts[:3]  # Show first 3
-            prompts_preview = "\n\n---\n\n".join([f"**Pair {i+1}:**\n```\n{p}\n```" for i, p in enumerate(prompts_preview)])
-        else:
-            prompts_preview = "No prompts to generate"
+        # 9. Generate LLM prompts preview (placeholder for now)
+        prompts_preview = f"""
+**Total Escalated Pairs**: {int(escalated)}
+
+**Sample Prompt Template** (for {escalate_to}):
+
+```
+You are an expert in entity matching for beer records.
+
+Task: Determine if these two records refer to the same beer.
+
+Record A:
+- Beer Name: [Beer_Name_l]
+- Brewery: [Brew_Factory_Name_l]
+- ABV: [ABV_l]
+- Style: [Style_l]
+
+Record B:
+- Beer Name: [Beer_Name_r]
+- Brewery: [Brew_Factory_Name_r]
+- ABV: [ABV_r]
+- Style: [Style_r]
+
+Traditional Score: [match_prob]
+
+Please analyze and respond with:
+Decision: [MATCH / NO-MATCH]
+Confidence: [0-100]
+Reasoning: [Brief explanation]
+```
+
+**Note**: Prompts would be generated for all {int(escalated)} escalated pairs.
+"""
 
         return triage_summary, metrics_table, preview, prompts_preview
 
     except Exception as e:
-        error_msg = f"Error: {str(e)}"
+        import traceback
+        error_msg = f"Error: {str(e)}\n\n{traceback.format_exc()}"
         return error_msg, error_msg, error_msg, error_msg
 
 
@@ -151,10 +252,10 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
         with gr.Column(scale=1):
             gr.Markdown("### 1️⃣ Data Upload")
             file_input = gr.File(
-                label="Upload candidate_pairs.csv",
-                file_types=[".csv"]
+                label="Upload beer_data.zip",
+                file_types=[".zip"]
             )
-            #gr.Markdown("Expected columns: `title_l`, `title_r`, `brand_l`, `brand_r`, `price_l`, `price_r`, optional `label`")
+            gr.Markdown("Expected: ZIP file containing tableA.csv, tableB.csv, train.csv, valid.csv, test.csv")
 
             gr.Markdown("### 2️⃣ Budget & Priors")
             budget_input = gr.Slider(
