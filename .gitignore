@@ -8,6 +8,7 @@ __pycache__/
 
 # Data files
 data/
+models/saved/
 
 # Distribution / packaging
 .Python
