@@ -13,6 +13,22 @@ sys.path.append(os.path.join(os.path.dirname(__file__), 'models'))
 from data_loader import load_dataframes, load_csv_from_zip
 from models.traditional import extract_traditional_features, TraditionalMatcher
 
+# Try to import PLM matcher (optional)
+try:
+    from models.plm_matcher import PLMatcher
+    PLM_AVAILABLE = True
+except ImportError:
+    PLM_AVAILABLE = False
+    print("Warning: PLM matcher not available. Install sentence-transformers to enable PLM tier.")
+
+# Try to import LLM matcher (optional)
+try:
+    from models.llm_matcher import LLMMatcher
+    LLM_AVAILABLE = True
+except ImportError:
+    LLM_AVAILABLE = False
+    print("Warning: LLM matcher not available. Install requests to enable LLM tier.")
+
 # Default priors
 DEFAULT_PRIORS = {
     "Traditional": {"cost": 1, "acc": 0.70},
@@ -29,7 +45,9 @@ def process_matching(
     llm_cost: float, llm_acc: float,
     human_cost: float, human_acc: float,
     tau_high: float, tau_low: float,
-    escalate_to: str
+    n_traditional: int,
+    n_plm: int,
+    n_llm: int
 ) -> Tuple[str, str, str, str]:
     """
     Main processing pipeline for budgeted entity matching.
@@ -44,71 +62,205 @@ def process_matching(
         # For demo, we'll process validation set
         df = beer_valid
         has_labels = 'label' in df.columns
+        n_total = len(df)
 
-        # 2. Extract traditional features
+        # Validate allocation matches exactly
+        total_allocated = n_traditional + n_plm + n_llm
+        n_human = n_total - total_allocated
+
+        if total_allocated > n_total:
+            error_msg = f"❌ **Error**: Total allocated ({total_allocated}) exceeds available pairs ({n_total}). Please adjust allocation."
+            return error_msg, error_msg, error_msg, error_msg
+
+        if n_human < 0:
+            error_msg = f"❌ **Error**: Invalid allocation. Human pairs cannot be negative."
+            return error_msg, error_msg, error_msg, error_msg
+
+        # 2. Initialize matchers
+        traditional_matcher = TraditionalMatcher(threshold=0.5)
+
+        # Try to load trained PLM matcher if available
+        plm_matcher = None
+        if PLM_AVAILABLE and n_plm > 0:
+            try:
+                from pathlib import Path
+                plm_model_path = Path("D:/Research/models/saved/plm/all-MiniLM-L6-v2")
+                if plm_model_path.exists():
+                    plm_matcher = PLMatcher(model_name='all-MiniLM-L6-v2', use_hybrid=True)
+                    plm_matcher.load(str(plm_model_path))
+                else:
+                    # Train on-the-fly if not available (for demo)
+                    print("Warning: PLM model not found. Training on train set...")
+                    plm_matcher = PLMatcher(model_name='all-MiniLM-L6-v2', use_hybrid=True)
+                    plm_matcher.train(beer_train)
+            except Exception as e:
+                print(f"Warning: Could not load/train PLM matcher: {e}")
+                plm_matcher = None
+
+        # Try to initialize LLM matcher if available
+        llm_matcher = None
+        if LLM_AVAILABLE and n_llm > 0:
+            try:
+                # Try Ollama first (local, free)
+                llm_matcher = LLMMatcher(model_name='llama3.1:8b')
+                print("✓ LLM matcher initialized (Ollama: llama3.1:8b)")
+            except Exception as e:
+                print(f"Warning: Could not initialize LLM matcher with Ollama: {e}")
+                print("Tip: Install Ollama and run 'ollama pull llama3.1:8b'")
+                llm_matcher = None
+
+        # 3. Compute initial uncertainty using Traditional matcher
+        # This is used to sort pairs by uncertainty for tier allocation
         features_df = extract_traditional_features(df)
+        initial_probs = traditional_matcher.predict_proba(features_df)
+        df['uncertainty'] = 1 - np.abs(initial_probs - 0.5)
+        df = df.sort_values('uncertainty', ascending=False).reset_index(drop=True)
 
-        # 3. Initialize traditional matcher and compute match probabilities
-        matcher = TraditionalMatcher(threshold=0.5)
-        match_probs = matcher.predict_proba(features_df)
-        predictions = matcher.predict(features_df)
+        # 4. Allocate pairs to tiers based on user specification
+        # Sort by uncertainty (most uncertain first) for allocation
+        tier_allocation = []
+        current_idx = 0
+
+        # Traditional tier
+        if n_traditional > 0:
+            trad_indices = list(range(current_idx, current_idx + n_traditional))
+            tier_allocation.extend([('Traditional', idx) for idx in trad_indices])
+            current_idx += n_traditional
+
+        # PLM tier
+        if n_plm > 0:
+            plm_indices = list(range(current_idx, current_idx + n_plm))
+            tier_allocation.extend([('PLM', idx) for idx in plm_indices])
+            current_idx += n_plm
+
+        # LLM tier
+        if n_llm > 0:
+            llm_indices = list(range(current_idx, current_idx + n_llm))
+            tier_allocation.extend([('LLM', idx) for idx in llm_indices])
+            current_idx += n_llm
+
+        # Assign tiers to dataframe
+        df['assigned_tier'] = 'Unprocessed'  # Default: not processed
+        for tier, idx in tier_allocation:
+            df.loc[idx, 'assigned_tier'] = tier
+
+        # 5. Run appropriate matcher for each tier
+        # Initialize arrays for predictions and probabilities
+        match_probs = np.zeros(len(df))
+        predictions = np.zeros(len(df), dtype=int)
+
+        # Process Traditional tier
+        if n_traditional > 0:
+            trad_mask = df['assigned_tier'] == 'Traditional'
+            trad_df = df[trad_mask]
+            if len(trad_df) > 0:
+                trad_features = extract_traditional_features(trad_df)
+                match_probs[trad_mask] = traditional_matcher.predict_proba(trad_features)
+                predictions[trad_mask] = traditional_matcher.predict(trad_features)
+
+        # Process PLM tier
+        if n_plm > 0 and plm_matcher is not None:
+            plm_mask = df['assigned_tier'] == 'PLM'
+            plm_df = df[plm_mask]
+            if len(plm_df) > 0:
+                match_probs[plm_mask] = plm_matcher.predict_proba(plm_df)
+                predictions[plm_mask] = plm_matcher.predict(plm_df)
+        elif n_plm > 0:
+            # Fallback to traditional if PLM not available
+            print("Warning: PLM not available, using Traditional matcher for PLM tier")
+            plm_mask = df['assigned_tier'] == 'PLM'
+            plm_df = df[plm_mask]
+            if len(plm_df) > 0:
+                plm_features = extract_traditional_features(plm_df)
+                match_probs[plm_mask] = traditional_matcher.predict_proba(plm_features)
+                predictions[plm_mask] = traditional_matcher.predict(plm_features)
+
+        # Process LLM tier
+        if n_llm > 0 and llm_matcher is not None:
+            llm_mask = df['assigned_tier'] == 'LLM'
+            llm_df = df[llm_mask]
+            if len(llm_df) > 0:
+                match_probs[llm_mask] = llm_matcher.predict_proba(llm_df)
+                predictions[llm_mask] = llm_matcher.predict(llm_df)
+        elif n_llm > 0:
+            # Fallback to traditional if LLM not available
+            print("Warning: LLM not available, using Traditional matcher for LLM tier")
+            llm_mask = df['assigned_tier'] == 'LLM'
+            llm_df = df[llm_mask]
+            if len(llm_df) > 0:
+                llm_features = extract_traditional_features(llm_df)
+                match_probs[llm_mask] = traditional_matcher.predict_proba(llm_features)
+                predictions[llm_mask] = traditional_matcher.predict(llm_features)
 
         # Add predictions to dataframe
         df['match_prob'] = match_probs
         df['prediction'] = predictions
 
-        # 4. Apply dual-threshold routing
-        n_total = len(df)
-        accepted = (match_probs >= tau_high).sum()
-        rejected = (match_probs <= tau_low).sum()
-        escalated = ((match_probs > tau_low) & (match_probs < tau_high)).sum()
+        # 5. Within the PROCESSED pairs, find uncertain ones for Human review
+        # Only look at pairs that were assigned to a tier
+        processed_df = df[df['assigned_tier'] != 'Unprocessed'].copy()
 
-        # Calculate costs
-        cost_traditional = n_total * trad_cost
-        escalated_cost = escalated * (llm_cost if escalate_to == "LLM" else human_cost)
-        total_cost = cost_traditional + escalated_cost
+        # Apply thresholds to processed pairs only
+        if len(processed_df) > 0:
+            processed_match_probs = match_probs[processed_df.index]
+            uncertain_mask = (processed_match_probs > tau_low) & (processed_match_probs < tau_high)
+            n_uncertain_human = uncertain_mask.sum()
 
-        # Budget enforcement
-        budget_exceeded = False
-        if total_cost > budget:
-            # Reduce escalation to fit budget
-            available_for_escalation = budget - cost_traditional
-            max_escalate = int(available_for_escalation / (llm_cost if escalate_to == "LLM" else human_cost))
+            # Mark uncertain pairs for human review
+            uncertain_indices = processed_df.index[uncertain_mask]
+            df.loc[uncertain_indices, 'needs_human_review'] = True
+        else:
+            n_uncertain_human = 0
 
-            # Select top uncertain pairs
-            escalate_mask = (match_probs > tau_low) & (match_probs < tau_high)
-            escalate_indices = np.where(escalate_mask)[0]
+        # 6. Calculate costs (only for processed pairs)
+        cost_traditional = n_traditional * trad_cost
+        cost_plm = n_plm * plm_cost
+        cost_llm = n_llm * llm_cost
+        # No automatic human cost - human only reviews uncertain pairs if needed
+        cost_human = 0  # Human review is manual, not automatic processing
+        total_cost = cost_traditional + cost_plm + cost_llm
 
-            if len(escalate_indices) > max_escalate:
-                # Rank by uncertainty (distance from 0.5)
-                uncertainties = 1 - np.abs(match_probs[escalate_indices] - 0.5)
-                top_uncertain = escalate_indices[np.argsort(-uncertainties)[:max_escalate]]
-                escalated = max_escalate
-                budget_exceeded = True
+        # Budget check
+        budget_exceeded = total_cost > budget
 
-            total_cost = budget
-
-        # 5. Build results dictionary for display
+        # 6. Build results dictionary for display
+        n_unprocessed = n_total - total_allocated
         results = {
             'total_pairs': n_total,
-            'n_accept': int(accepted),
-            'n_reject': int(rejected),
-            'n_escalate': int(escalated),
+            'n_processed': total_allocated,
+            'n_unprocessed': n_unprocessed,
+            'n_traditional': n_traditional,
+            'n_plm': n_plm,
+            'n_llm': n_llm,
+            'n_uncertain_human': int(n_uncertain_human),
             'budget_total': budget,
             'budget_used': int(total_cost),
             'budget_exceeded': budget_exceeded,
-            'escalate_to': escalate_to,
             'cost_traditional': int(cost_traditional),
-            'cost_escalation': int(escalated_cost),
+            'cost_plm': int(cost_plm),
+            'cost_llm': int(cost_llm),
         }
 
-        # Save results to JSON
-        results_json = {
-            'metadata': results,
-            'predictions': predictions.tolist(),
-            'probabilities': match_probs.tolist(),
-            'features': features_df.drop(columns=['label'], errors='ignore').to_dict('records')
-        }
+        # Save results to JSON (only processed pairs)
+        if len(processed_df) > 0:
+            processed_features = features_df.loc[processed_df.index].drop(columns=['label'], errors='ignore')
+            results_json = {
+                'metadata': results,
+                'processed_pairs': {
+                    'predictions': predictions[processed_df.index].tolist(),
+                    'probabilities': match_probs[processed_df.index].tolist(),
+                    'tier_assignments': df.loc[processed_df.index, 'assigned_tier'].tolist(),
+                    'needs_human_review': df.loc[processed_df.index, 'needs_human_review'].tolist(),
+                    'features': processed_features.to_dict('records')
+                },
+                'unprocessed_count': int(n_unprocessed)
+            }
+        else:
+            results_json = {
+                'metadata': results,
+                'processed_pairs': {},
+                'unprocessed_count': int(n_unprocessed)
+            }
 
         json_path = 'D:/Research/data/beer_data/traditional_results.json'
         with open(json_path, 'w') as f:
@@ -117,11 +269,13 @@ def process_matching(
         # 6. Generate triage summary
         triage_summary = _format_triage_summary(results)
 
-        # 7. Calculate metrics if labels available
+        # 7. Calculate metrics if labels available (only on processed pairs)
         metrics_table = ""
-        if has_labels:
-            y_true = features_df['label'].values
-            y_pred = predictions
+        if has_labels and len(processed_df) > 0:
+            # Get labels and predictions for processed pairs only
+            processed_features = features_df.loc[processed_df.index]
+            y_true = processed_features['label'].values
+            y_pred = predictions[processed_df.index]
 
             metrics = {
                 'Accuracy': accuracy_score(y_true, y_pred),
@@ -134,34 +288,33 @@ def process_matching(
             }
             metrics_table = _format_metrics(metrics)
         else:
-            metrics_table = "No labels provided - metrics unavailable"
+            if not has_labels:
+                metrics_table = "No labels provided - metrics unavailable"
+            else:
+                metrics_table = "No processed pairs - metrics unavailable"
 
-        # 8. Preview escalated pairs
-        escalate_mask = (match_probs > tau_low) & (match_probs < tau_high)
-        escalated_df = df[escalate_mask].copy()
-        escalated_df['match_prob'] = match_probs[escalate_mask]
+        # 8. Preview Human-escalated pairs (uncertain pairs from processed set only)
+        human_df = df[df['needs_human_review'] == True].copy()
 
-        if len(escalated_df) > 0:
-            # Show top 10 most uncertain
-            escalated_df['uncertainty'] = 1 - np.abs(escalated_df['match_prob'] - 0.5)
-            escalated_df = escalated_df.sort_values('uncertainty', ascending=False).head(10)
+        if len(human_df) > 0:
+            # Show top 10 most uncertain pairs recommended for human review
+            human_df = human_df.sort_values('uncertainty', ascending=False).head(10)
 
-            preview_df = escalated_df[['Beer_Name_l', 'Beer_Name_r', 'Brew_Factory_Name_l',
-                                       'Brew_Factory_Name_r', 'match_prob']].copy()
+            preview_df = human_df[['Beer_Name_l', 'Beer_Name_r', 'Brew_Factory_Name_l',
+                                    'Brew_Factory_Name_r', 'match_prob', 'assigned_tier']].copy()
             preview = preview_df.to_html(index=False)
         else:
-            preview = "No pairs escalated"
+            preview = "No uncertain pairs require human review"
 
-        # 9. Generate LLM prompts preview (placeholder for now)
+        # 9. Generate Human review prompts preview
         prompts_preview = f"""
-**Total Escalated Pairs**: {int(escalated)}
+**Uncertain Pairs (recommended for Human review)**: {n_uncertain_human}
+**Source**: Selected from {total_allocated} processed pairs based on confidence thresholds
 
-**Sample Prompt Template** (for {escalate_to}):
+**Sample Human Review Template**:
 
 ```
-You are an expert in entity matching for beer records.
-
-Task: Determine if these two records refer to the same beer.
+You are reviewing a beer entity matching decision.
 
 Record A:
 - Beer Name: [Beer_Name_l]
@@ -176,14 +329,17 @@ Record B:
 - Style: [Style_r]
 
 Traditional Score: [match_prob]
+Uncertainty: [uncertainty]
 
-Please analyze and respond with:
-Decision: [MATCH / NO-MATCH]
-Confidence: [0-100]
-Reasoning: [Brief explanation]
+Please review and decide:
+☐ MATCH
+☐ NO-MATCH
+☐ UNSURE
+
+Reasoning: ___________________________
 ```
 
-**Note**: Prompts would be generated for all {int(escalated)} escalated pairs.
+**Note**: Human review is manual and not automatically costed. These {n_uncertain_human} uncertain pairs are flagged for optional human review.
 """
 
         return triage_summary, metrics_table, preview, prompts_preview
@@ -197,19 +353,33 @@ Reasoning: [Brief explanation]
 def _format_triage_summary(results: Dict[str, Any]) -> str:
     """Format triage statistics as markdown."""
     total = results['total_pairs']
-    accepted = results['n_accept']
-    rejected = results['n_reject']
-    escalated = results['n_escalate']
+    n_processed = results['n_processed']
+    n_unprocessed = results['n_unprocessed']
+    n_trad = results['n_traditional']
+    n_plm = results['n_plm']
+    n_llm = results['n_llm']
+    n_uncertain = results['n_uncertain_human']
+
     budget_used = results['budget_used']
     budget_total = results['budget_total']
 
-    summary = f"""
-## Triage Summary
+    cost_trad = results['cost_traditional']
+    cost_plm = results['cost_plm']
+    cost_llm = results['cost_llm']
 
-- **Total Pairs**: {total:,}
-- **Accepted** (high confidence match): {accepted:,} ({100*accepted/total:.1f}%)
-- **Rejected** (high confidence non-match): {rejected:,} ({100*rejected/total:.1f}%)
-- **Escalated** (uncertain → {results['escalate_to']}): {escalated:,} ({100*escalated/total:.1f}%)
+    summary = f"""
+## Tier Allocation Summary
+
+**Total Pairs Available**: {total:,}
+**Processed**: {n_processed:,} pairs ({100*n_processed/total:.1f}%)
+**Unprocessed**: {n_unprocessed:,} pairs ({100*n_unprocessed/total:.1f}%)
+
+### Processed Pairs by Tier:
+- **Traditional** (Cost: 1 per pair): {n_trad:,} pairs → Cost: {cost_trad:,}
+- **PLM** (Cost: 2 per pair): {n_plm:,} pairs → Cost: {cost_plm:,}
+- **LLM** (Cost: 50 per pair): {n_llm:,} pairs → Cost: {cost_llm:,}
+
+**Uncertain pairs (recommended for Human review)**: {n_uncertain:,} out of {n_processed:,} processed pairs
 
 ---
 
@@ -220,7 +390,7 @@ def _format_triage_summary(results: Dict[str, Any]) -> str:
 """
 
     if results.get('budget_exceeded', False):
-        summary += f"\n⚠️ **Warning**: Budget constraint active. Escalated only top {escalated} pairs by uncertainty."
+        summary += f"\n⚠️ **Warning**: Budget exceeded! Total cost ({budget_used:,}) exceeds budget ({budget_total:,})."
 
     return summary
 
@@ -253,9 +423,15 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             gr.Markdown("### 1️⃣ Data Upload")
             file_input = gr.File(
                 label="Upload beer_data.zip",
-                file_types=[".zip"]
+                file_types=[".zip"],
+                scale=0
             )
-            gr.Markdown("Expected: ZIP file containing tableA.csv, tableB.csv, train.csv, valid.csv, test.csv")
+
+            with gr.Row():
+                total_pairs_display = gr.Markdown("**Total pairs available**: Upload file first to see count")
+                use_all_pairs = gr.Checkbox(label="Use all available pairs", value=True, scale=0)
+
+            gr.Markdown("_When checked: remaining pairs auto-allocated to Traditional tier (lowest cost)_")
 
             gr.Markdown("### 2️⃣ Budget & Priors")
             budget_input = gr.Slider(
@@ -266,39 +442,45 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                 label="Total Budget"
             )
 
-            gr.Markdown("**Cost & Accuracy Priors:**")
+            gr.Markdown("**Cost, Accuracy & Pair Allocation:**")
+            gr.Markdown("_Enter number of pairs for each tier (must sum to total available pairs)_")
 
             with gr.Row():
                 trad_cost = gr.Number(value=1, label="Traditional Cost")
+                n_traditional_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
                 trad_acc = gr.Slider(0, 1, value=0.70, label="Traditional Accuracy")
 
             with gr.Row():
                 plm_cost = gr.Number(value=2, label="PLM Cost")
+                n_plm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
                 plm_acc = gr.Slider(0, 1, value=0.80, label="PLM Accuracy")
 
             with gr.Row():
                 llm_cost = gr.Number(value=3, label="LLM Cost")
+                n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
                 llm_acc = gr.Slider(0, 1, value=0.90, label="LLM Accuracy")
 
             with gr.Row():
                 human_cost = gr.Number(value=5, label="Human Cost")
+                n_human_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
                 human_acc = gr.Slider(0, 1, value=1.00, label="Human Accuracy")
 
-            gr.Markdown("### 3️⃣ Routing Thresholds")
+            allocation_summary = gr.Markdown("**Allocation**: Enter pair counts after uploading data")
+            validation_status = gr.Markdown("")
+
+            gr.Markdown("### 3️⃣ Thresholds for Human Review")
+            gr.Markdown("Define uncertainty range for pairs requiring human review:")
+
             tau_high = gr.Slider(
                 0.5, 1.0, value=0.85, step=0.05,
-                label="τ_high (accept if prob ≥ τ_high)"
+                label="τ_high (high confidence threshold)"
             )
             tau_low = gr.Slider(
                 0.0, 0.5, value=0.15, step=0.05,
-                label="τ_low (reject if prob ≤ τ_low)"
+                label="τ_low (low confidence threshold)"
             )
 
-            escalate_to = gr.Radio(
-                choices=["LLM", "Human"],
-                value="LLM",
-                label="Escalate uncertain pairs to:"
-            )
+            gr.Markdown("_Pairs with probability between τ_low and τ_high are uncertain and recommended for human review._")
 
             submit_btn = gr.Button("🚀 Run Matching", variant="primary", size="lg")
 
@@ -310,11 +492,103 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             with gr.Accordion("Performance Metrics", open=True):
                 metrics_output = gr.Markdown()
 
-            with gr.Accordion("Escalated Pairs Preview", open=False):
+            with gr.Accordion("Human Review Pairs Preview", open=False):
                 escalated_output = gr.HTML()
 
-            with gr.Accordion("LLM Prompts Preview (first 3)", open=False):
+            with gr.Accordion("Human Review Template", open=False):
                 prompts_output = gr.Markdown()
+
+    # Store total pairs globally (will be set when file is uploaded)
+    total_pairs_available = gr.State(value=0)
+
+    # Helper function to update total pairs display
+    def update_total_pairs_display(file):
+        """Update the total pairs count when file is uploaded."""
+        if file is None:
+            return "**Total pairs available**: Upload file first to see count", 0
+        try:
+            dataframes = load_csv_from_zip(file.name)
+            beer_train, beer_test, beer_valid = load_dataframes(dataframes)
+            n_total = len(beer_valid)
+            return f"**Total pairs available**: {n_total} (validation set)", n_total
+        except Exception as e:
+            return f"**Error loading file**: {str(e)}", 0
+
+    # Helper function to update allocation and auto-calculate remaining pairs
+    def update_allocation_summary(n_trad, n_plm, n_llm, total_available, use_all):
+        """Update allocation summary based on mode (use all or partial)."""
+        n_plm = int(n_plm or 0)
+        n_llm = int(n_llm or 0)
+
+        if total_available == 0:
+            return "**Allocation**: Upload file first to enable allocation", gr.Number(value=0, interactive=not use_all), 0, "⚠️ **Upload data first**"
+
+        if use_all:
+            # MODE 1: Use all pairs - remaining go to Traditional (lowest cost)
+            # Traditional input is auto-calculated and read-only
+
+            # Auto-fill remaining to Traditional
+            remaining = total_available - (n_plm + n_llm)
+            n_trad_final = remaining
+            n_human = 0
+
+            if remaining < 0:
+                status_msg = f"❌ **Error**: PLM({n_plm}) + LLM({n_llm}) = {n_plm + n_llm} exceeds total {total_available}"
+                summary = f"**Allocation**: ❌ Invalid"
+                n_trad_final = 0
+            else:
+                status_msg = f"✓ Using all {total_available} pairs (remaining {remaining} → Traditional)"
+                summary = f"**Allocation**: Trad({n_trad_final}) + PLM({n_plm}) + LLM({n_llm}) = {total_available} ✓"
+
+            return summary, gr.Number(value=n_trad_final, interactive=False), n_human, status_msg
+        else:
+            # MODE 2: Partial allocation - user can manually set all values
+            # Traditional input is editable
+            n_trad_final = int(n_trad or 0)
+            total_allocated = n_trad_final + n_plm + n_llm
+            n_human = 0  # No human tier in this mode
+
+            if total_allocated > total_available:
+                status_msg = f"❌ **Error**: Allocated {total_allocated} pairs but only {total_available} available"
+                summary = f"**Allocation**: Trad({n_trad_final}) + PLM({n_plm}) + LLM({n_llm}) = {total_allocated} > {total_available} ❌"
+            else:
+                unused = total_available - total_allocated
+                status_msg = f"✓ Using {total_allocated}/{total_available} pairs ({unused} unused)"
+                summary = f"**Allocation**: Trad({n_trad_final}) + PLM({n_plm}) + LLM({n_llm}) = {total_allocated} ✓"
+
+            return summary, gr.Number(value=n_trad_final, interactive=True), n_human, status_msg
+
+    # Wire up file upload to display total pairs and store state
+    file_input.change(
+        fn=update_total_pairs_display,
+        inputs=[file_input],
+        outputs=[total_pairs_display, total_pairs_available]
+    )
+
+    # Wire up allocation inputs to summary (all trigger on any change)
+    allocation_inputs = [n_traditional_input, n_plm_input, n_llm_input, total_pairs_available, use_all_pairs]
+    allocation_outputs = [allocation_summary, n_traditional_input, n_human_input, validation_status]
+
+    n_traditional_input.change(
+        fn=update_allocation_summary,
+        inputs=allocation_inputs,
+        outputs=allocation_outputs
+    )
+    n_plm_input.change(
+        fn=update_allocation_summary,
+        inputs=allocation_inputs,
+        outputs=allocation_outputs
+    )
+    n_llm_input.change(
+        fn=update_allocation_summary,
+        inputs=allocation_inputs,
+        outputs=allocation_outputs
+    )
+    use_all_pairs.change(
+        fn=update_allocation_summary,
+        inputs=allocation_inputs,
+        outputs=allocation_outputs
+    )
 
     # Wire up the submit button
     submit_btn.click(
@@ -326,7 +600,9 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             llm_cost, llm_acc,
             human_cost, human_acc,
             tau_high, tau_low,
-            escalate_to
+            n_traditional_input,
+            n_plm_input,
+            n_llm_input
         ],
         outputs=[triage_output, metrics_output, escalated_output, prompts_output]
     )
