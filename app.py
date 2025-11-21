@@ -443,12 +443,58 @@ def _format_metrics(metrics: Dict[str, float]) -> str:
     return table
 
 
+def handle_login(username: str, password: str):
+    """Handle login and show/hide appropriate screens."""
+    if authenticate_user(username, password):
+        role = USERS[username]["role"]
+        return (
+            gr.Row(visible=False),  # Hide login screen
+            gr.Tabs(visible=True),  # Show dashboard
+            f"✓ Welcome, **{username}** ({role})"  # Success message
+        )
+    else:
+        return (
+            gr.Row(visible=True),   # Keep login screen visible
+            gr.Tabs(visible=False), # Keep dashboard hidden
+            "❌ Invalid username or password"  # Error message
+        )
+
+
 # Build Gradio interface
 with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     gr.Markdown("# 💰 Budgeted Entity Matching Demo")
-    #gr.Markdown("**Login**: Admin (`admin`/`admin123`) or User (`user`/`user123`)")
     
-    with gr.Tabs():
+    # Login Screen
+    with gr.Row(visible=True) as login_screen:
+        with gr.Column(scale=1):
+            pass  # Empty column for spacing
+        with gr.Column(scale=1):
+            gr.Markdown("## 🔐 Login")
+            gr.Markdown("Please enter your credentials to access the dashboard")
+            
+            username_input = gr.Textbox(
+                label="Username",
+                placeholder="Enter username",
+                max_lines=1
+            )
+            password_input = gr.Textbox(
+                label="Password",
+                placeholder="Enter password",
+                type="password",
+                max_lines=1
+            )
+            login_button = gr.Button("Login", variant="primary", size="lg")
+            login_message = gr.Markdown("")
+            
+            gr.Markdown("---")
+            gr.Markdown("**Demo Credentials:**")
+            gr.Markdown("- Admin: `admin` / `admin123`")
+            gr.Markdown("- User: `user` / `user123`")
+        with gr.Column(scale=1):
+            pass  # Empty column for spacing
+    
+    # Dashboard (initially hidden)
+    with gr.Tabs(visible=False) as dashboard:
         # ========== ADMIN TAB ==========
         with gr.Tab("👑 Admin Dashboard"):
             with gr.Row():
@@ -560,6 +606,13 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     # Store current file input for processing
     current_file_input = gr.State(value=None)
     current_data_format = gr.State(value="ZIP (CSV files)")
+    
+    # Wire up login button
+    login_button.click(
+        fn=handle_login,
+        inputs=[username_input, password_input],
+        outputs=[login_screen, dashboard, login_message]
+    )
 
     # Helper function to update total pairs display
     def update_total_pairs_display(data_format, zip_file, serialized_files):
