@@ -1,7 +1,31 @@
-gradio>=4.0.0
-pandas>=2.0.0
-numpy>=1.24.0
-scikit-learn>=1.3.0
-sentence-transformers>=2.2.0
-torch>=2.0.0
-zipfile36>=0.1.3
+# ============================================================================
+# Budgeted Entity Matching - Python Dependencies
+# ============================================================================
+
+# Core Framework
+gradio>=4.0.0                    # Web interface for demo
+pandas>=2.0.0                    # Data manipulation
+numpy>=1.24.0                    # Numerical computing
+
+# Machine Learning
+scikit-learn>=1.3.0              # Traditional ML (LogReg, metrics)
+python-Levenshtein>=0.21.0       # Edit distance for traditional features
+
+# TIER 2: PLM (Pre-trained Language Models)
+sentence-transformers>=2.7.0     # SBERT embeddings (updated for latest models)
+torch>=2.0.0                     # PyTorch backend for transformers
+transformers>=4.36.0             # HuggingFace transformers library
+joblib>=1.3.0                    # Model serialization
+
+# TIER 3: LLM (Large Language Models)
+# For Ollama (local LLM inference - FREE)
+requests>=2.31.0                 # HTTP client for Ollama API
+
+# For OpenRouter (cloud-based open-source LLMs - FREE tier available)
+# Uncomment if using OpenRouter instead of Ollama
+# No additional packages needed (uses requests)
+
+# Data Processing (built-in, no install needed)
+# zipfile - standard library
+# json - standard library
+# re - standard library
