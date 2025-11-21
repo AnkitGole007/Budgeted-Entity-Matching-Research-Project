@@ -11,6 +11,7 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_sc
 sys.path.append(os.path.join(os.path.dirname(__file__), 'models'))
 
 from data_loader import load_dataframes, load_csv_from_zip
+from serialized_data_loader import load_serialized_from_upload
 from models.traditional import extract_traditional_features, TraditionalMatcher
 
 # Try to import PLM matcher (optional)
@@ -37,6 +38,16 @@ DEFAULT_PRIORS = {
     "Human": {"cost": 5, "acc": 1.00}
 }
 
+# User credentials
+USERS = {
+    "admin": {"password": "admin123", "role": "admin"},
+    "user": {"password": "user123", "role": "user"},
+}
+
+def authenticate_user(username: str, password: str) -> bool:
+    """Authenticate user for Gradio."""
+    return username in USERS and USERS[username]["password"] == password
+
 def process_matching(
     file,
     budget: int,
@@ -47,7 +58,8 @@ def process_matching(
     tau_high: float, tau_low: float,
     n_traditional: int,
     n_plm: int,
-    n_llm: int
+    n_llm: int,
+    data_format: str
 ) -> Tuple[str, str, str, str]:
     """
     Main processing pipeline for budgeted entity matching.
@@ -55,9 +67,30 @@ def process_matching(
     Returns: (triage_summary, metrics_table, escalated_pairs_preview, prompts_preview)
     """
     try:
-        # 1. Load data from zip file
-        dataframes = load_csv_from_zip(file.name)
-        beer_train, beer_test, beer_valid = load_dataframes(dataframes)
+        # 1. Load data based on format
+        if data_format == "ZIP (CSV files)":
+            # Original ZIP format
+            if file is None:
+                error_msg = "❌ **Error**: Please upload a ZIP file"
+                return error_msg, error_msg, error_msg, error_msg
+            dataframes = load_csv_from_zip(file.name)
+            beer_train, beer_test, beer_valid = load_dataframes(dataframes)
+        else:
+            # Serialized format - expect list of three files
+            if file is None or not isinstance(file, list) or len(file) != 3:
+                error_msg = "❌ **Error**: Serialized format requires 3 files (train.txt, valid.txt, test.txt)"
+                return error_msg, error_msg, error_msg, error_msg
+            
+            # Identify files by name
+            train_file = next((f for f in file if 'train' in f.name.lower()), None)
+            valid_file = next((f for f in file if 'valid' in f.name.lower()), None)
+            test_file = next((f for f in file if 'test' in f.name.lower()), None)
+            
+            if not all([train_file, valid_file, test_file]):
+                error_msg = "❌ **Error**: Files must be named train.txt, valid.txt, and test.txt"
+                return error_msg, error_msg, error_msg, error_msg
+            
+            beer_train, beer_valid, beer_test = load_serialized_from_upload(train_file, valid_file, test_file)
 
         # For demo, we'll process validation set
         df = beer_valid
@@ -413,106 +446,158 @@ def _format_metrics(metrics: Dict[str, float]) -> str:
 # Build Gradio interface
 with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     gr.Markdown("# 💰 Budgeted Entity Matching Demo")
-    # gr.Markdown("""
-    # Upload candidate pairs, set your budget and cost/accuracy priors, then run budgeted matching with dual-threshold routing.
-    # The system will route pairs to accept/reject/escalate based on uncertainty and budget constraints.
-    # """)
-
-    with gr.Row():
-        with gr.Column(scale=1):
-            gr.Markdown("### 1️⃣ Data Upload")
-            file_input = gr.File(
-                label="Upload beer_data.zip",
-                file_types=[".zip"],
-                scale=0
-            )
-
+    #gr.Markdown("**Login**: Admin (`admin`/`admin123`) or User (`user`/`user123`)")
+    
+    with gr.Tabs():
+        # ========== ADMIN TAB ==========
+        with gr.Tab("👑 Admin Dashboard"):
             with gr.Row():
-                total_pairs_display = gr.Markdown("**Total pairs available**: Upload file first to see count")
-                use_all_pairs = gr.Checkbox(label="Use all available pairs", value=True, scale=0)
+                with gr.Column(scale=1):
+                    gr.Markdown("### 1️⃣ Data Upload")
+                    
+                    # Data format selection
+                    data_format = gr.Radio(
+                        choices=["ZIP (CSV files)", "Serialized (TXT files)"],
+                        value="ZIP (CSV files)",
+                        label="Data Format (Choose your input data format)"
+                    )
+                    
+                    # ZIP file input (original format)
+                    with gr.Group(visible=True) as zip_input_group:
+                        gr.Markdown("📄 Upload zip file (CSV files):")
+                        zip_file_input = gr.File(
+                            label="Upload zip file",
+                            file_types=[".zip"],
+                            height=150
+                        )
+                    
+                    # Serialized files input (Ditto format)
+                    with gr.Group(visible=False) as serialized_input_group:
+                        gr.Markdown("📄 Upload serialized files (Ditto format):")
+                        serialized_files_input = gr.File(
+                            label="Select text files",
+                            file_types=[".txt"],
+                            file_count="multiple",
+                            height=150
+                        )
 
-            gr.Markdown("_When checked: remaining pairs auto-allocated to Traditional tier (lowest cost)_")
+                    total_pairs_display = gr.Markdown("**Total pairs available**: Upload file(s) first to see count")
 
-            gr.Markdown("### 2️⃣ Budget & Priors")
-            budget_input = gr.Slider(
-                minimum=100,
-                maximum=10000,
-                value=2000,
-                step=100,
-                label="Total Budget"
-            )
+                    with gr.Row():
+                        gr.Markdown("_When checked: remaining pairs auto-allocated to Traditional tier (lowest cost)_")
+                        use_all_pairs = gr.Checkbox(label="Use all available pairs", value=True, scale=0, min_width=200)
 
-            gr.Markdown("**Cost, Accuracy & Pair Allocation:**")
-            gr.Markdown("_Enter number of pairs for each tier (must sum to total available pairs)_")
+                    
 
-            with gr.Row():
-                trad_cost = gr.Number(value=1, label="Traditional Cost")
-                n_traditional_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
-                trad_acc = gr.Slider(0, 1, value=0.70, label="Traditional Accuracy")
+                    gr.Markdown("### 2️⃣ Budget & Priors")
+                    budget_input = gr.Slider(
+                        minimum=100,
+                        maximum=10000,
+                        value=2000,
+                        step=100,
+                        label="Total Budget"
+                    )
 
-            with gr.Row():
-                plm_cost = gr.Number(value=2, label="PLM Cost")
-                n_plm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
-                plm_acc = gr.Slider(0, 1, value=0.80, label="PLM Accuracy")
+                    gr.Markdown("**Cost, Accuracy & Pair Allocation:**")
+                    gr.Markdown("_Enter number of pairs for each tier (must sum to total available pairs)_")
 
-            with gr.Row():
-                llm_cost = gr.Number(value=3, label="LLM Cost")
-                n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
-                llm_acc = gr.Slider(0, 1, value=0.90, label="LLM Accuracy")
+                    with gr.Row():
+                        trad_cost = gr.Number(value=1, label="Traditional Cost")
+                        n_traditional_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
+                        trad_acc = gr.Slider(0, 1, value=0.70, label="Traditional Accuracy")
 
-            with gr.Row():
-                human_cost = gr.Number(value=5, label="Human Cost")
-                n_human_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
-                human_acc = gr.Slider(0, 1, value=1.00, label="Human Accuracy")
+                    with gr.Row():
+                        plm_cost = gr.Number(value=2, label="PLM Cost")
+                        n_plm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
+                        plm_acc = gr.Slider(0, 1, value=0.80, label="PLM Accuracy")
 
-            allocation_summary = gr.Markdown("**Allocation**: Enter pair counts after uploading data")
-            validation_status = gr.Markdown("")
+                    with gr.Row():
+                        llm_cost = gr.Number(value=3, label="LLM Cost")
+                        n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
+                        llm_acc = gr.Slider(0, 1, value=0.90, label="LLM Accuracy")
 
-            gr.Markdown("### 3️⃣ Thresholds for Human Review")
-            gr.Markdown("Define uncertainty range for pairs requiring human review:")
+                    with gr.Row():
+                        human_cost = gr.Number(value=5, label="Human Cost")
+                        n_human_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
+                        human_acc = gr.Slider(0, 1, value=1.00, label="Human Accuracy")
 
-            tau_high = gr.Slider(
-                0.5, 1.0, value=0.85, step=0.05,
-                label="τ_high (high confidence threshold)"
-            )
-            tau_low = gr.Slider(
-                0.0, 0.5, value=0.15, step=0.05,
-                label="τ_low (low confidence threshold)"
-            )
+                    allocation_summary = gr.Markdown("**Allocation**: Enter pair counts after uploading data")
+                    validation_status = gr.Markdown("")
 
-            gr.Markdown("_Pairs with probability between τ_low and τ_high are uncertain and recommended for human review._")
+                    gr.Markdown("### 3️⃣ Thresholds for Human Review")
+                    gr.Markdown("Define uncertainty range for pairs requiring human review:")
 
-            submit_btn = gr.Button("🚀 Run Matching", variant="primary", size="lg")
+                    tau_high = gr.Slider(
+                        0.5, 1.0, value=0.85, step=0.05,
+                        label="τ_high (high confidence threshold)"
+                    )
+                    tau_low = gr.Slider(
+                        0.0, 0.5, value=0.15, step=0.05,
+                        label="τ_low (low confidence threshold)"
+                    )
 
-        with gr.Column(scale=2):
-            gr.Markdown("### 📊 Results")
+                    gr.Markdown("_Pairs with probability between τ_low and τ_high are uncertain and recommended for human review._")
 
-            triage_output = gr.Markdown(label="Triage Summary")
+                    submit_btn = gr.Button("🚀 Run Matching", variant="primary", size="lg")
 
-            with gr.Accordion("Performance Metrics", open=True):
-                metrics_output = gr.Markdown()
+                with gr.Column(scale=2):
+                    gr.Markdown("### 📊 Results")
 
-            with gr.Accordion("Human Review Pairs Preview", open=False):
-                escalated_output = gr.HTML()
+                    triage_output = gr.Markdown(label="Triage Summary")
 
-            with gr.Accordion("Human Review Template", open=False):
-                prompts_output = gr.Markdown()
+                    with gr.Accordion("Performance Metrics", open=True):
+                        metrics_output = gr.Markdown()
+
+                    with gr.Accordion("Human Review Pairs Preview", open=False):
+                        escalated_output = gr.HTML()
+
+                    with gr.Accordion("Human Review Template", open=False):
+                        prompts_output = gr.Markdown()
 
     # Store total pairs globally (will be set when file is uploaded)
     total_pairs_available = gr.State(value=0)
+    
+    # Store current file input for processing
+    current_file_input = gr.State(value=None)
+    current_data_format = gr.State(value="ZIP (CSV files)")
 
     # Helper function to update total pairs display
-    def update_total_pairs_display(file):
-        """Update the total pairs count when file is uploaded."""
-        if file is None:
-            return "**Total pairs available**: Upload file first to see count", 0
+    def update_total_pairs_display(data_format, zip_file, serialized_files):
+        """Update the total pairs count when files are uploaded."""
         try:
-            dataframes = load_csv_from_zip(file.name)
-            beer_train, beer_test, beer_valid = load_dataframes(dataframes)
-            n_total = len(beer_valid)
-            return f"**Total pairs available**: {n_total} (validation set)", n_total
+            if data_format == "ZIP (CSV files)":
+                if zip_file is None:
+                    return "**Total pairs available**: Upload ZIP file first", 0, None, data_format
+                dataframes = load_csv_from_zip(zip_file.name)
+                beer_train, beer_test, beer_valid = load_dataframes(dataframes)
+                n_total = len(beer_valid)
+                return f"**Total pairs available**: {n_total} (validation set)", n_total, zip_file, data_format
+            else:
+                # Serialized format
+                if serialized_files is None or len(serialized_files) != 3:
+                    return "**Total pairs available**: Upload all 3 TXT files first", 0, None, data_format
+                
+                # Identify files by name
+                train_file = next((f for f in serialized_files if 'train' in f.name.lower()), None)
+                valid_file = next((f for f in serialized_files if 'valid' in f.name.lower()), None)
+                test_file = next((f for f in serialized_files if 'test' in f.name.lower()), None)
+                
+                if not all([train_file, valid_file, test_file]):
+                    return "**Total pairs available**: ⚠️ Files must be named train.txt, valid.txt, test.txt", 0, None, data_format
+                
+                beer_train, beer_valid, beer_test = load_serialized_from_upload(train_file, valid_file, test_file)
+                n_total = len(beer_valid)
+                return f"**Total pairs available**: {n_total} (validation set)", n_total, serialized_files, data_format
         except Exception as e:
-            return f"**Error loading file**: {str(e)}", 0
+            return f"**Error loading files**: {str(e)}", 0, None, data_format
+    
+    # Helper function to toggle input visibility based on format
+    def toggle_input_format(format_choice):
+        """Show/hide appropriate input groups based on selected format."""
+        if format_choice == "ZIP (CSV files)":
+            return gr.Group(visible=True), gr.Group(visible=False)
+        else:
+            return gr.Group(visible=False), gr.Group(visible=True)
 
     # Helper function to update allocation and auto-calculate remaining pairs
     def update_allocation_summary(n_trad, n_plm, n_llm, total_available, use_all):
@@ -558,12 +643,20 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
 
             return summary, gr.Number(value=n_trad_final, interactive=True), n_human, status_msg
 
-    # Wire up file upload to display total pairs and store state
-    file_input.change(
-        fn=update_total_pairs_display,
-        inputs=[file_input],
-        outputs=[total_pairs_display, total_pairs_available]
+    # Wire up format selection to toggle input visibility
+    data_format.change(
+        fn=toggle_input_format,
+        inputs=[data_format],
+        outputs=[zip_input_group, serialized_input_group]
     )
+    
+    # Wire up file uploads to update total pairs display
+    for file_component in [zip_file_input, serialized_files_input]:
+        file_component.change(
+            fn=update_total_pairs_display,
+            inputs=[data_format, zip_file_input, serialized_files_input],
+            outputs=[total_pairs_display, total_pairs_available, current_file_input, current_data_format]
+        )
 
     # Wire up allocation inputs to summary (all trigger on any change)
     allocation_inputs = [n_traditional_input, n_plm_input, n_llm_input, total_pairs_available, use_all_pairs]
@@ -594,7 +687,7 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     submit_btn.click(
         fn=process_matching,
         inputs=[
-            file_input, budget_input,
+            current_file_input, budget_input,
             trad_cost, trad_acc,
             plm_cost, plm_acc,
             llm_cost, llm_acc,
@@ -602,7 +695,8 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             tau_high, tau_low,
             n_traditional_input,
             n_plm_input,
-            n_llm_input
+            n_llm_input,
+            current_data_format
         ],
         outputs=[triage_output, metrics_output, escalated_output, prompts_output]
     )
