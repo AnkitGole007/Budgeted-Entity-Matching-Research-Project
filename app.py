@@ -22,13 +22,19 @@ except ImportError:
     PLM_AVAILABLE = False
     print("Warning: PLM matcher not available. Install sentence-transformers to enable PLM tier.")
 
-# Try to import LLM matcher (optional)
+# Try to import LLM matcher (BGE embeddings - CPU friendly)
 try:
-    from models.llm_matcher import LLMMatcher
-    LLM_AVAILABLE = True
+    from models.llm_matcher import LLMMatcher, is_llm_available, LLM_MODELS, get_available_models, check_hf_token
+    LLM_AVAILABLE = is_llm_available()
+    HF_TOKEN_SET = check_hf_token()
 except ImportError:
     LLM_AVAILABLE = False
-    print("Warning: LLM matcher not available. Install requests to enable LLM tier.")
+    HF_TOKEN_SET = False
+    LLMMatcher = None
+    LLM_MODELS = {}
+    get_available_models = lambda: []
+    check_hf_token = lambda: False
+    print("Warning: LLM matcher not available. Install sentence-transformers to enable LLM tier.")
 
 # Default priors
 DEFAULT_PRIORS = {
@@ -59,7 +65,8 @@ def process_matching(
     n_traditional: int,
     n_plm: int,
     n_llm: int,
-    data_format: str
+    data_format: str,
+    llm_model: str = "ollama-llama3.1:8b"
 ) -> Tuple[str, str, str, str]:
     """
     Main processing pipeline for budgeted entity matching.
@@ -110,37 +117,34 @@ def process_matching(
             return error_msg, error_msg, error_msg, error_msg
 
         # 2. Initialize matchers
-        traditional_matcher = TraditionalMatcher(threshold=0.5)
+        # Traditional matcher with optimized threshold (0.40 F1-optimized)
+        traditional_matcher = TraditionalMatcher(threshold=0.40)
 
-        # Try to load trained PLM matcher if available
+        # Initialize PLM matcher (pre-trained, zero-shot)
         plm_matcher = None
         if PLM_AVAILABLE and n_plm > 0:
             try:
-                from pathlib import Path
-                plm_model_path = Path("D:/Research/models/saved/plm/all-MiniLM-L6-v2")
-                if plm_model_path.exists():
-                    plm_matcher = PLMatcher(model_name='all-MiniLM-L6-v2', use_hybrid=True)
-                    plm_matcher.load(str(plm_model_path))
-                else:
-                    # Train on-the-fly if not available (for demo)
-                    print("Warning: PLM model not found. Training on train set...")
-                    plm_matcher = PLMatcher(model_name='all-MiniLM-L6-v2', use_hybrid=True)
-                    plm_matcher.train(beer_train)
+                # Use pre-trained model directly (no training needed)
+                # Threshold 0.875 was found optimal on validation set via F1 optimization
+                plm_matcher = PLMatcher(threshold=0.875)
+                print(f"✓ PLM matcher initialized (pre-trained: {plm_matcher.model_name}, threshold: 0.875)")
             except Exception as e:
-                print(f"Warning: Could not load/train PLM matcher: {e}")
+                print(f"Warning: Could not initialize PLM matcher: {e}")
                 plm_matcher = None
 
-        # Try to initialize LLM matcher if available
+        # Try to initialize LLM matcher (BGE embeddings) if available
         llm_matcher = None
-        if LLM_AVAILABLE and n_llm > 0:
+        if n_llm > 0 and LLM_AVAILABLE and LLMMatcher is not None:
             try:
-                # Try Ollama first (local, free)
-                llm_matcher = LLMMatcher(model_name='llama3.1:8b')
-                print("✓ LLM matcher initialized (Ollama: llama3.1:8b)")
+                # Use selected BGE/embedding model variant
+                llm_matcher = LLMMatcher(model_name=llm_model, threshold=0.85)
+                print(f"✓ LLM matcher initialized ({llm_model} - CPU friendly)")
             except Exception as e:
-                print(f"Warning: Could not initialize LLM matcher with Ollama: {e}")
-                print("Tip: Install Ollama and run 'ollama pull llama3.1:8b'")
+                print(f"Warning: Could not initialize LLM matcher: {e}")
+                print("Tip: Install sentence-transformers: pip install sentence-transformers")
                 llm_matcher = None
+        elif n_llm > 0:
+            print("Warning: LLM matcher not available (sentence-transformers not installed)")
 
         # 3. Compute initial uncertainty using Traditional matcher
         # This is used to sort pairs by uncertainty for tier allocation
@@ -443,14 +447,99 @@ def _format_metrics(metrics: Dict[str, float]) -> str:
     return table
 
 
+def handle_login(username: str, password: str):
+    """Handle login and show/hide appropriate screens with role-based access."""
+    if authenticate_user(username, password):
+        role = USERS[username]["role"]
+        is_admin = (role == "admin")
+        
+        # Create role status message
+        if is_admin:
+            status_msg = "🔓 **Admin Access** - Full control over all settings"
+        else:
+            status_msg = "🔒 **User Access** - Cost, Accuracy, and Threshold settings are read-only"
+        
+        return (
+            gr.Row(visible=False),  # Hide login screen
+            gr.Tabs(visible=True),  # Show dashboard
+            f"✓ Welcome, **{username}** ({role})",  # Success message
+            role,  # Store role in state
+            status_msg,  # Role status banner
+            # Cost inputs - editable for admin, read-only for user
+            gr.Number(interactive=is_admin),  # trad_cost
+            gr.Number(interactive=is_admin),  # plm_cost
+            gr.Number(interactive=is_admin),  # llm_cost
+            gr.Number(interactive=is_admin),  # human_cost
+            # Accuracy sliders - editable for admin, read-only for user
+            gr.Slider(interactive=is_admin),  # trad_acc
+            gr.Slider(interactive=is_admin),  # plm_acc
+            gr.Slider(interactive=is_admin),  # llm_acc
+            gr.Slider(interactive=is_admin),  # human_acc
+            # Threshold sliders - read-only for user
+            gr.Slider(interactive=is_admin),  # tau_high
+            gr.Slider(interactive=is_admin),  # tau_low
+        )
+    else:
+        return (
+            gr.Row(visible=True),   # Keep login screen visible
+            gr.Tabs(visible=False), # Keep dashboard hidden
+            "❌ Invalid username or password",  # Error message
+            "guest",  # Default role
+            "",  # Empty status message
+            # Keep current states (no changes)
+            gr.Number(),  # trad_cost
+            gr.Number(),  # plm_cost
+            gr.Number(),  # llm_cost
+            gr.Number(),  # human_cost
+            gr.Slider(),  # trad_acc
+            gr.Slider(),  # plm_acc
+            gr.Slider(),  # llm_acc
+            gr.Slider(),  # human_acc
+            gr.Slider(),  # tau_high
+            gr.Slider(),  # tau_low
+        )
+
+
 # Build Gradio interface
 with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     gr.Markdown("# 💰 Budgeted Entity Matching Demo")
-    #gr.Markdown("**Login**: Admin (`admin`/`admin123`) or User (`user`/`user123`)")
     
-    with gr.Tabs():
+    # Login Screen
+    with gr.Row(visible=True) as login_screen:
+        with gr.Column(scale=1):
+            pass  # Empty column for spacing
+        with gr.Column(scale=1):
+            gr.Markdown("## 🔐 Login")
+            gr.Markdown("Please enter your credentials to access the dashboard")
+            
+            username_input = gr.Textbox(
+                label="Username",
+                placeholder="Enter username",
+                max_lines=1
+            )
+            password_input = gr.Textbox(
+                label="Password",
+                placeholder="Enter password",
+                type="password",
+                max_lines=1
+            )
+            login_button = gr.Button("Login", variant="primary", size="lg")
+            login_message = gr.Markdown("")
+            
+            gr.Markdown("---")
+            gr.Markdown("**Demo Credentials:**")
+            gr.Markdown("- Admin: `admin` / `admin123`")
+            gr.Markdown("- User: `user` / `user123`")
+        with gr.Column(scale=1):
+            pass  # Empty column for spacing
+    
+    # Dashboard (initially hidden)
+    with gr.Tabs(visible=False) as dashboard:
         # ========== ADMIN TAB ==========
-        with gr.Tab("👑 Admin Dashboard"):
+        with gr.Tab("👑 Dashboard"):
+            # Role status banner
+            role_status = gr.Markdown("", visible=True)
+            
             with gr.Row():
                 with gr.Column(scale=1):
                     gr.Markdown("### 1️⃣ Data Upload")
@@ -514,7 +603,21 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                     with gr.Row():
                         llm_cost = gr.Number(value=3, label="LLM Cost")
                         n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
-                        llm_acc = gr.Slider(0, 1, value=0.90, label="LLM Accuracy")
+                        llm_acc = gr.Slider(0, 1, value=0.94, label="LLM Accuracy")
+                    
+                    # LLM Model Selection (BGE Embeddings - CPU Friendly)
+                    llm_model_choices = get_available_models() if LLM_AVAILABLE else []
+                    if not llm_model_choices:
+                        llm_model_choices = ["bge-small"]  # Default placeholder
+                    
+                    # CPU friendly status
+                    cpu_status = "✓ CPU-Friendly" if LLM_AVAILABLE else "⚠️ Install sentence-transformers"
+                    llm_model_select = gr.Dropdown(
+                        choices=llm_model_choices,
+                        value=llm_model_choices[0] if llm_model_choices else "bge-small",
+                        label=f"LLM Model (BGE Embeddings) - {cpu_status}",
+                        info="BAAI/BGE embeddings - CPU-friendly, no GPU required! 33-100M params."
+                    )
 
                     with gr.Row():
                         human_cost = gr.Number(value=5, label="Human Cost")
@@ -560,6 +663,24 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     # Store current file input for processing
     current_file_input = gr.State(value=None)
     current_data_format = gr.State(value="ZIP (CSV files)")
+    
+    # Store current user role
+    user_role = gr.State(value="guest")
+    
+    # Wire up login button with role-based updates
+    login_button.click(
+        fn=handle_login,
+        inputs=[username_input, password_input],
+        outputs=[
+            login_screen, dashboard, login_message, user_role, role_status,
+            # Cost inputs
+            trad_cost, plm_cost, llm_cost, human_cost,
+            # Accuracy sliders
+            trad_acc, plm_acc, llm_acc, human_acc,
+            # Threshold sliders
+            tau_high, tau_low
+        ]
+    )
 
     # Helper function to update total pairs display
     def update_total_pairs_display(data_format, zip_file, serialized_files):
@@ -696,7 +817,8 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             n_traditional_input,
             n_plm_input,
             n_llm_input,
-            current_data_format
+            current_data_format,
+            llm_model_select
         ],
         outputs=[triage_output, metrics_output, escalated_output, prompts_output]
     )

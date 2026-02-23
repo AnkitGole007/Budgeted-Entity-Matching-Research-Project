@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from sklearn.metrics import precision_score, recall_score, f1_score, precision_recall_curve, auc
+from sklearn.metrics import precision_score, recall_score, f1_score, precision_recall_curve, auc, roc_auc_score
 from typing import Dict, Any
 
 def calculate_metrics(
@@ -48,15 +48,19 @@ def calculate_metrics(
     precisions, recalls, _ = precision_recall_curve(y_true, df['match_prob'])
     pr_auc = auc(recalls, precisions)
 
-    # Accuracy
+    # ROC-AUC (for completeness, though PR-AUC is better for imbalanced data)
+    roc_auc = roc_auc_score(y_true, df['match_prob']) if len(np.unique(y_true)) > 1 else 0.0
+
+    # Accuracy (less informative with imbalanced data - 15% positive class)
     accuracy = (y_true == y_pred).mean()
 
     metrics = {
+        'F1-Score': f1,  # PRIMARY: Most important for imbalanced data
         'Precision': precision,
         'Recall': recall,
-        'F1-Score': f1,
-        'Accuracy': accuracy,
-        'PR-AUC': pr_auc,
+        'PR-AUC': pr_auc,  # Excellent for imbalanced data
+        'ROC-AUC': roc_auc,
+        'Accuracy': accuracy,  # Less informative with 15% positive class
         'Total Pairs': len(y_true),
         'True Matches': int(y_true.sum()),
         'Predicted Matches': int(y_pred.sum())
