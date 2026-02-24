@@ -132,19 +132,19 @@ def process_matching(
                 print(f"Warning: Could not initialize PLM matcher: {e}")
                 plm_matcher = None
 
-        # Try to initialize LLM matcher (BGE embeddings) if available
+        # Try to initialize LLM matcher (GGUF generative LLM) if available
         llm_matcher = None
         if n_llm > 0 and LLM_AVAILABLE and LLMMatcher is not None:
             try:
-                # Use selected BGE/embedding model variant
-                llm_matcher = LLMMatcher(model_name=llm_model, threshold=0.85)
-                print(f"✓ LLM matcher initialized ({llm_model} - CPU friendly)")
+                # Use selected generative LLM (Qwen or Phi, GGUF via llama-cpp-python)
+                llm_matcher = LLMMatcher(model_name=llm_model, threshold=0.5)
+                print(f"✓ LLM matcher initialized ({llm_model} - CPU GGUF)")
             except Exception as e:
                 print(f"Warning: Could not initialize LLM matcher: {e}")
-                print("Tip: Install sentence-transformers: pip install sentence-transformers")
+                print("Tip: pip install llama-cpp-python huggingface_hub")
                 llm_matcher = None
         elif n_llm > 0:
-            print("Warning: LLM matcher not available (sentence-transformers not installed)")
+            print("Warning: LLM matcher not available. Run: pip install llama-cpp-python huggingface_hub")
 
         # 3. Compute initial uncertainty using Traditional matcher
         # This is used to sort pairs by uncertainty for tier allocation
@@ -666,18 +666,18 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                         n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
                         llm_acc = gr.Slider(0, 1, value=0.94, label="LLM Accuracy")
                     
-                    # LLM Model Selection (BGE Embeddings - CPU Friendly)
+                    # LLM Model Selection (Generative GGUF LLMs — CPU only)
                     llm_model_choices = get_available_models() if LLM_AVAILABLE else []
                     if not llm_model_choices:
-                        llm_model_choices = ["bge-small"]  # Default placeholder
-                    
-                    # CPU friendly status
-                    cpu_status = "✓ CPU-Friendly" if LLM_AVAILABLE else "⚠️ Install sentence-transformers"
+                        llm_model_choices = ["qwen2.5-1.5b", "phi-3.5-mini"]
+
+                    # Status label
+                    cpu_status = "✓ CPU-Only" if LLM_AVAILABLE else "⚠️ pip install llama-cpp-python huggingface_hub"
                     llm_model_select = gr.Dropdown(
                         choices=llm_model_choices,
-                        value=llm_model_choices[0] if llm_model_choices else "bge-small",
-                        label=f"LLM Model (BGE Embeddings) - {cpu_status}",
-                        info="BAAI/BGE embeddings - CPU-friendly, no GPU required! 33-100M params."
+                        value="qwen2.5-1.5b" if "qwen2.5-1.5b" in llm_model_choices else llm_model_choices[0],
+                        label=f"LLM Model (Generative GGUF) — {cpu_status}",
+                        info="Qwen2.5-1.5B (~1 GB) or Phi-3.5-mini (~2.4 GB). Downloaded automatically. No GPU needed."
                     )
 
                     with gr.Row():
