@@ -1,4 +1,29 @@
+---
+title: Budgeted Entity Matching Dashboard
+emoji: 💰
+colorFrom: blue
+colorTo: purple
+sdk: gradio
+sdk_version: 5.22.0
+app_file: app.py
+pinned: false
+---
+
 # 💰 Budgeted Entity Matching System
+
+## 🚀 Deploy on Hugging Face Spaces
+
+1. Create a new Space on Hugging Face.
+2. Choose `Gradio` as the SDK.
+3. Push this repository to the Space.
+4. Ensure `app.py` is at repo root and `requirements.txt` is present.
+5. Space will auto-build and run the dashboard.
+
+### Notes for Spaces
+
+- The app auto-detects Hugging Face Spaces and starts in public demo mode.
+- LLM tier is optional; if GGUF/llama-cpp dependencies are not installed, Traditional and PLM tiers still work.
+- For private/gated models, set secrets in Space Settings as needed (for example `HF_TOKEN`).
 
 A multi-tier entity matching system with intelligent budget allocation across Traditional, PLM, and LLM matchers.
 
