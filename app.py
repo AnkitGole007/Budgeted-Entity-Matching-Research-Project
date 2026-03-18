@@ -5,7 +5,7 @@ from typing import Tuple, Dict, Any
 import json
 import sys
 import os
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
 
 # Add models directory to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'models'))
@@ -132,26 +132,30 @@ def process_matching(
                 print(f"Warning: Could not initialize PLM matcher: {e}")
                 plm_matcher = None
 
-        # Try to initialize LLM matcher (BGE embeddings) if available
+        # Try to initialize LLM matcher (GGUF generative LLM) if available
         llm_matcher = None
         if n_llm > 0 and LLM_AVAILABLE and LLMMatcher is not None:
             try:
-                # Use selected BGE/embedding model variant
-                llm_matcher = LLMMatcher(model_name=llm_model, threshold=0.85)
-                print(f"✓ LLM matcher initialized ({llm_model} - CPU friendly)")
+                # Use selected generative LLM (Qwen or Phi, GGUF via llama-cpp-python)
+                llm_matcher = LLMMatcher(model_name=llm_model, threshold=0.5)
+                print(f"✓ LLM matcher initialized ({llm_model} - CPU GGUF)")
             except Exception as e:
                 print(f"Warning: Could not initialize LLM matcher: {e}")
-                print("Tip: Install sentence-transformers: pip install sentence-transformers")
+                print("Tip: pip install llama-cpp-python huggingface_hub")
                 llm_matcher = None
         elif n_llm > 0:
-            print("Warning: LLM matcher not available (sentence-transformers not installed)")
+            print("Warning: LLM matcher not available. Run: pip install llama-cpp-python huggingface_hub")
 
         # 3. Compute initial uncertainty using Traditional matcher
         # This is used to sort pairs by uncertainty for tier allocation
-        features_df = extract_traditional_features(df)
-        initial_probs = traditional_matcher.predict_proba(features_df)
+        initial_features = extract_traditional_features(df)
+        initial_probs = traditional_matcher.predict_proba(initial_features)
         df['uncertainty'] = 1 - np.abs(initial_probs - 0.5)
-        df = df.sort_values('uncertainty', ascending=False).reset_index(drop=True)
+        # Sort ascending: least uncertain -> Traditional (cheapest/weakest),
+        # most uncertain -> PLM/LLM (strongest) -- optimal for budgeted matching
+        df = df.sort_values('uncertainty', ascending=True).reset_index(drop=True)
+        # Recompute features aligned with the sorted df (fixes label-prediction alignment)
+        features_df = extract_traditional_features(df)
 
         # 4. Allocate pairs to tiers based on user specification
         # Sort by uncertainty (most uncertain first) for allocation
@@ -236,6 +240,7 @@ def process_matching(
         # 5. Within the PROCESSED pairs, find uncertain ones for Human review
         # Only look at pairs that were assigned to a tier
         processed_df = df[df['assigned_tier'] != 'Unprocessed'].copy()
+        df['needs_human_review'] = False  # Initialise before conditional assignment
 
         # Apply thresholds to processed pairs only
         if len(processed_df) > 0:
@@ -309,9 +314,8 @@ def process_matching(
         # 7. Calculate metrics if labels available (only on processed pairs)
         metrics_table = ""
         if has_labels and len(processed_df) > 0:
-            # Get labels and predictions for processed pairs only
-            processed_features = features_df.loc[processed_df.index]
-            y_true = processed_features['label'].values
+            # Use df directly (labels aligned after sort+reset_index)
+            y_true = df.loc[processed_df.index, 'label'].values
             y_pred = predictions[processed_df.index]
 
             metrics = {
@@ -323,7 +327,28 @@ def process_matching(
                 'True Matches': int(y_true.sum()),
                 'Predicted Matches': int(y_pred.sum()),
             }
-            metrics_table = _format_metrics(metrics)
+
+            # Confusion matrix
+            cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
+
+            # Per-tier metrics
+            tier_metrics = {}
+            for tier_name in ['Traditional', 'PLM', 'LLM']:
+                tier_mask = df.loc[processed_df.index, 'assigned_tier'].values == tier_name
+                if tier_mask.sum() > 0:
+                    t_true = y_true[tier_mask]
+                    t_pred = y_pred[tier_mask]
+                    tier_metrics[tier_name] = {
+                        'pairs': int(tier_mask.sum()),
+                        'accuracy': accuracy_score(t_true, t_pred),
+                        'f1': f1_score(t_true, t_pred, zero_division=0),
+                        'precision': precision_score(t_true, t_pred, zero_division=0),
+                        'recall': recall_score(t_true, t_pred, zero_division=0),
+                        'true_matches': int(t_true.sum()),
+                        'pred_matches': int(t_pred.sum()),
+                    }
+
+            metrics_table = _format_metrics_enhanced(metrics, cm, tier_metrics)
         else:
             if not has_labels:
                 metrics_table = "No labels provided - metrics unavailable"
@@ -443,6 +468,42 @@ def _format_metrics(metrics: Dict[str, float]) -> str:
             table += f"| {key} | {value:.3f} |\n"
         else:
             table += f"| {key} | {value} |\n"
+
+    return table
+
+
+def _format_metrics_enhanced(metrics: Dict[str, float], cm: np.ndarray, tier_metrics: Dict) -> str:
+    """Format enhanced metrics with confusion matrix and per-tier breakdown."""
+    table = "## Performance Metrics\n\n"
+    table += "| Metric | Value |\n"
+    table += "|--------|-------|\n"
+
+    for key, value in metrics.items():
+        if isinstance(value, float):
+            table += f"| {key} | {value:.3f} |\n"
+        else:
+            table += f"| {key} | {value} |\n"
+
+    # Confusion matrix
+    if cm.shape == (2, 2):
+        tn, fp, fn, tp = cm.ravel()
+        table += "\n### Confusion Matrix\n\n"
+        table += "| | Predicted Non-Match | Predicted Match |\n"
+        table += "|---|---|---|\n"
+        table += f"| **Actual Non-Match** | {tn} (TN) | {fp} (FP) |\n"
+        table += f"| **Actual Match** | {fn} (FN) | {tp} (TP) |\n"
+
+    # Per-tier breakdown
+    if tier_metrics:
+        table += "\n### Per-Tier Breakdown\n\n"
+        table += "| Tier | Pairs | Accuracy | Precision | Recall | F1 | True+ | Pred+ |\n"
+        table += "|------|-------|----------|-----------|--------|-----|--------|--------|\n"
+        for tier_name, tm in tier_metrics.items():
+            table += (
+                f"| {tier_name} | {tm['pairs']} | {tm['accuracy']:.3f} | "
+                f"{tm['precision']:.3f} | {tm['recall']:.3f} | {tm['f1']:.3f} | "
+                f"{tm['true_matches']} | {tm['pred_matches']} |\n"
+            )
 
     return table
 
@@ -605,18 +666,18 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                         n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
                         llm_acc = gr.Slider(0, 1, value=0.94, label="LLM Accuracy")
                     
-                    # LLM Model Selection (BGE Embeddings - CPU Friendly)
+                    # LLM Model Selection (Generative GGUF LLMs — CPU only)
                     llm_model_choices = get_available_models() if LLM_AVAILABLE else []
                     if not llm_model_choices:
-                        llm_model_choices = ["bge-small"]  # Default placeholder
-                    
-                    # CPU friendly status
-                    cpu_status = "✓ CPU-Friendly" if LLM_AVAILABLE else "⚠️ Install sentence-transformers"
+                        llm_model_choices = ["qwen2.5-1.5b", "phi-3.5-mini"]
+
+                    # Status label
+                    cpu_status = "✓ CPU-Only" if LLM_AVAILABLE else "⚠️ pip install llama-cpp-python huggingface_hub"
                     llm_model_select = gr.Dropdown(
                         choices=llm_model_choices,
-                        value=llm_model_choices[0] if llm_model_choices else "bge-small",
-                        label=f"LLM Model (BGE Embeddings) - {cpu_status}",
-                        info="BAAI/BGE embeddings - CPU-friendly, no GPU required! 33-100M params."
+                        value="qwen2.5-1.5b" if "qwen2.5-1.5b" in llm_model_choices else llm_model_choices[0],
+                        label=f"LLM Model (Generative GGUF) — {cpu_status}",
+                        info="Qwen2.5-1.5B (~1 GB) or Phi-3.5-mini (~2.4 GB). Downloaded automatically. No GPU needed."
                     )
 
                     with gr.Row():

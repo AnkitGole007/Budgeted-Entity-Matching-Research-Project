@@ -143,6 +143,20 @@ def token_sort_ratio(s1: str, s2: str) -> float:
     return 1.0 if sorted_s1 == sorted_s2 else edit_distance_normalized(sorted_s1, sorted_s2)
 
 
+def char_ngram_similarity(s1: str, s2: str, n: int = 3) -> float:
+    """Compute character n-gram Jaccard similarity for typo-robust matching."""
+    if not s1 and not s2:
+        return 1.0
+    if not s1 or not s2:
+        return 0.0
+    s1_norm, s2_norm = normalize_text(s1), normalize_text(s2)
+    if len(s1_norm) < n or len(s2_norm) < n:
+        return edit_distance_normalized(s1_norm, s2_norm)
+    ngrams1 = set(s1_norm[i:i+n] for i in range(len(s1_norm) - n + 1))
+    ngrams2 = set(s2_norm[i:i+n] for i in range(len(s2_norm) - n + 1))
+    return jaccard_similarity(ngrams1, ngrams2)
+
+
 
 
 # ============================================================================
@@ -176,6 +190,7 @@ def extract_beer_name_features(name_l: str, name_r: str) -> dict:
         'name_jaccard': jaccard_similarity(tokens_l, tokens_r),
         'name_edit_distance': edit_distance_normalized(norm_l, norm_r),
         'name_token_sort': token_sort_ratio(name_l, name_r),
+        'name_char_ngram': char_ngram_similarity(name_l, name_r),
     }
 
     return features
@@ -211,67 +226,90 @@ def extract_brewery_features(brewery_l: str, brewery_r: str) -> dict:
 
 def extract_abv_features(abv_l: str, abv_r: str) -> dict:
     """
-    Extract core features from ABV (Alcohol By Volume).
+    Extract features from ABV (Alcohol By Volume).
 
-    Features (2 most important):
-    - Absolute difference - Simple, effective for continuous numeric values
-    - Missing indicator - Important for handling incomplete data
-
-    Handles cases: both missing, one missing, both present.
+    Features:
+    - abv_diff_norm: Normalised ABV difference in [0, 1] (diff / 5.0, capped).
+      Set to 0.0 (neutral) when either side is missing -- only abv_missing
+      carries the missingness penalty, preventing a missing ABV from wiping
+      out all name/brewery signal for genuine matches.
+    - abv_missing: 1 if either ABV is absent, else 0.
+    - abv_ratio:   min/max ABV ratio in [0, 1]; 1.0 when missing (neutral).
     """
 
-    # Parse ABV values
     val_l = parse_abv(abv_l)
     val_r = parse_abv(abv_r)
 
-    # Check missing values
-    both_missing = (val_l == -1.0) and (val_r == -1.0)
     any_missing = (val_l == -1.0) or (val_r == -1.0)
 
-    if both_missing:
-        # Both missing - neutral signal
+    if any_missing:
+        # abv_diff_norm=0.0  → no difference penalty (neutral, weight is negative)
+        # abv_ratio=0.0      → no ratio contribution (neutral, weight is positive)
+        #                       Setting to 1.0 would give a phantom +0.05 boost
+        #                       as if the ABVs are perfectly equal, which is wrong.
+        # abv_missing=1      → carries the only (small) penalty for missing data.
         features = {
-            'abv_diff_abs': 0.0,
+            'abv_diff_norm': 0.0,
             'abv_missing': 1,
-        }
-    elif any_missing:
-        # One missing - penalty signal
-        features = {
-            'abv_diff_abs': 5.0,  # High penalty (midpoint of scale)
-            'abv_missing': 1,
+            'abv_ratio': 0.0,
         }
     else:
-        # Both present - compute actual difference
         diff_abs = abs(val_l - val_r)
+        max_abv = max(val_l, val_r)
         features = {
-            'abv_diff_abs': diff_abs,
+            'abv_diff_norm': min(diff_abs / 5.0, 1.0),
             'abv_missing': 0,
+            'abv_ratio': min(val_l, val_r) / max_abv if max_abv > 0 else 1.0,
         }
 
     return features
 
 
+def cross_brewery_in_name(beer_name_l: str, brewery_l: str,
+                          beer_name_r: str, brewery_r: str) -> dict:
+    """
+    Cross-field feature: fraction of brewery tokens found inside the opposing
+    beer name.  Captures the common pattern where a brewery name is embedded
+    inside the beer name on the other side, e.g.:
+      Beer_R = 'Coopers Cave Radeau Red Ale'  <--  Brew_R = 'Coopers Cave Ale Co'
+      Beer_R = 'Hideout Red Curry Ale'        <--  Brew_L = 'Hideout Brewing Co'
+    Returns the max of both directions so either pattern is captured.
+    """
+    _STOPWORDS = {'the', 'a', 'an', 'and', 'in', 'at', 'of', 'for', 'by', 's'}
+
+    beer_l_tok = tokenize(beer_name_l)
+    beer_r_tok = tokenize(beer_name_r)
+    brew_l_tok = {t for t in tokenize(brewery_l)
+                  if t not in _STOPWORDS and len(t) > 1}
+    brew_r_tok = {t for t in tokenize(brewery_r)
+                  if t not in _STOPWORDS and len(t) > 1}
+
+    def frac(a: set, b: set) -> float:
+        return len(a & b) / len(a) if a else 0.0
+
+    score = max(frac(brew_l_tok, beer_r_tok), frac(brew_r_tok, beer_l_tok))
+    return {'cross_brewery_in_name': score}
+
+
 def extract_style_features(style_l: str, style_r: str) -> dict:
     """
-    Extract features from beer style (categorical attribute).
+    Extract features from beer style.
 
     Features:
-    - Jaccard similarity - Handles partial style matches like
-      "American Amber / Red Ale" vs "Amber Ale"
-    - Contains common type - Checks if core style type matches
-
-    Style names often have variations, so token-based similarity
-    is more effective than exact match.
+    - Jaccard similarity - Handles partial style matches
+      (e.g., 'American IPA' vs 'IPA', 'Imperial Stout' vs 'Stout')
+    - Exact match - Binary signal for identical styles
     """
 
     norm_l = normalize_text(style_l)
     norm_r = normalize_text(style_r)
-    
+
     tokens_l = tokenize(style_l)
     tokens_r = tokenize(style_r)
 
     features = {
         'style_jaccard': jaccard_similarity(tokens_l, tokens_r),
+        'style_exact_match': 1 if norm_l == norm_r else 0,
     }
 
     return features
@@ -316,8 +354,13 @@ def extract_traditional_features(df: pd.DataFrame) -> pd.DataFrame:
             row.get('Style_r', '')
         )
 
+        cross_feats = cross_brewery_in_name(
+            row.get('Beer_Name_l', ''), row.get('Brew_Factory_Name_l', ''),
+            row.get('Beer_Name_r', ''), row.get('Brew_Factory_Name_r', ''),
+        )
+
         # Combine all features
-        all_feats = {**name_feats, **brewery_feats, **abv_feats, **style_feats}
+        all_feats = {**name_feats, **brewery_feats, **abv_feats, **style_feats, **cross_feats}
         features_list.append(all_feats)
 
     # Create DataFrame
@@ -365,21 +408,27 @@ class TraditionalMatcher:
         # Total weights sum to ~1.0 for interpretability
         # Weights optimized based on feature gap analysis (match vs non-match)
         self.weights = {
-            # Beer name features (50% weight - most discriminative)
-            'name_jaccard': 0.20,        # Gap: +0.28
-            'name_edit_distance': 0.15,  # Gap: +0.19
-            'name_token_sort': 0.15,     # Gap: +0.22
+            # Beer name features (50% weight)
+            'name_jaccard':       0.18,   # Token-level Jaccard overlap
+            'name_edit_distance': 0.14,   # Levenshtein similarity
+            'name_token_sort':    0.12,   # Order-invariant edit distance
+            'name_char_ngram':    0.08,   # Character 3-gram Jaccard (typos)
 
-            # Brewery features (35% weight - strongest signal!)
-            'brewery_jaccard': 0.20,      # Gap: +0.42 (very discriminative)
-            'brewery_exact_match': 0.15,  # Gap: +0.43 (very discriminative)
+            # Brewery features (28% weight)
+            'brewery_jaccard':    0.15,   # Token overlap
+            'brewery_exact_match': 0.10,  # Normalised exact match
 
-            # ABV features (10% weight - numeric similarity)
-            'abv_diff_abs': -0.05,  # Negative: penalty for difference (Gap: -1.0)
-            'abv_missing': -0.02,   # Small penalty for missing
+            # ABV features (7% weight) -- abv_diff_norm is already in [0,1]
+            'abv_diff_norm':     -0.10,   # Penalty for ABV difference
+            'abv_missing':       -0.02,   # Small penalty when ABV absent
+            'abv_ratio':          0.05,   # Scale-independent similarity
 
-            # Style features (5% weight - now uses Jaccard)
-            'style_jaccard': 0.05,
+            # Style features (8% weight)
+            'style_jaccard':      0.05,
+            'style_exact_match':  0.03,
+
+            # Cross-field: brewery tokens found in opposing beer name
+            'cross_brewery_in_name': 0.12,
         }
 
     def predict(self, features_df: pd.DataFrame) -> np.ndarray:
@@ -397,10 +446,15 @@ class TraditionalMatcher:
 
     def predict_proba(self, features_df: pd.DataFrame) -> np.ndarray:
         """
-        Compute match probability scores.
+        Compute calibrated match probability scores in [0, 1].
+
+        Scores are min-max calibrated using theoretical weight bounds so that
+        threshold=0.5 maps to the midpoint between worst and best possible
+        pair, making the threshold semantically meaningful regardless of
+        how many features are present.
 
         Returns:
-            Array of probabilities [0, 1]
+            Array of calibrated probabilities [0, 1]
         """
         scores = np.zeros(len(features_df))
 
@@ -408,8 +462,11 @@ class TraditionalMatcher:
             if feat in features_df.columns:
                 scores += features_df[feat].values * weight
 
-        # Clip to [0, 1] range
-        scores = np.clip(scores, 0, 1)
+        # Min-max calibration: map [theoretical_min, theoretical_max] -> [0, 1]
+        pos_max = sum(w for w in self.weights.values() if w > 0)
+        neg_min = sum(w for w in self.weights.values() if w < 0)
+        scores = (scores - neg_min) / (pos_max - neg_min)
+        scores = np.clip(scores, 0.0, 1.0)
 
         return scores
 
