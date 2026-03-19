@@ -24,47 +24,19 @@ jobs:
           fetch-depth: 0
           lfs: true
 
-      - name: Validate and normalize Hugging Face settings
-        id: hf
+      - name: Validate required secrets
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_USERNAME: ${{ secrets.HF_USERNAME }}
-          HF_SPACE_ID: ${{ secrets.HF_SPACE_ID }}
+          HF_SPACE_ID: AnkitGole07/BudgetAwareEntityMatching
         run: |
-          set -euo pipefail
-
-          HF_TOKEN_CLEAN="$(printf '%s' "$HF_TOKEN" | tr -d '\r\n')"
-          export HF_TOKEN_CLEAN
-          HF_USERNAME_CLEAN="$(printf '%s' "$HF_USERNAME" | tr -d '\r\n' | sed -e "s/^['\"[:space:]]*//" -e "s/['\"[:space:]]*$//")"
-          HF_SPACE_ID_CLEAN="$(printf '%s' "$HF_SPACE_ID" | tr -d '\r\n' | sed -e "s/^['\"[:space:]]*//" -e "s/['\"[:space:]]*$//")"
-
-          # Accept either raw "owner/space" or full URL and normalize to owner/space.
-          HF_SPACE_ID_CLEAN="${HF_SPACE_ID_CLEAN#https://huggingface.co/spaces/}"
-          HF_SPACE_ID_CLEAN="${HF_SPACE_ID_CLEAN#http://huggingface.co/spaces/}"
-          HF_SPACE_ID_CLEAN="${HF_SPACE_ID_CLEAN#huggingface.co/spaces/}"
-          HF_SPACE_ID_CLEAN="${HF_SPACE_ID_CLEAN#/}"
-          HF_SPACE_ID_CLEAN="${HF_SPACE_ID_CLEAN%/}"
-
-          if [ -z "$HF_TOKEN_CLEAN" ]; then
+          if [ -z "$HF_TOKEN" ]; then
             echo "Missing required secret: HF_TOKEN"
             exit 1
           fi
-          if [ -z "$HF_USERNAME_CLEAN" ]; then
-            echo "Missing required secret: HF_USERNAME"
-            exit 1
-          fi
-          if [ -z "$HF_SPACE_ID_CLEAN" ]; then
+          if [ -z "$HF_SPACE_ID" ]; then
             echo "Missing required secret: HF_SPACE_ID"
             exit 1
           fi
-
-          if [[ "$HF_SPACE_ID_CLEAN" != */* ]]; then
-            echo "HF_SPACE_ID must be in the format owner/space-name (or full Space URL)."
-            exit 1
-          fi
-
-          echo "hf_username=$HF_USERNAME_CLEAN" >> "$GITHUB_OUTPUT"
-          echo "hf_space_id=$HF_SPACE_ID_CLEAN" >> "$GITHUB_OUTPUT"
 
       - name: Configure Git
         run: |
@@ -74,20 +46,16 @@ jobs:
       - name: Push current branch to Hugging Face Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_USERNAME: ${{ steps.hf.outputs.hf_username }}
-          HF_SPACE_ID: ${{ steps.hf.outputs.hf_space_id }}
+          HF_SPACE_ID: AnkitGole07/BudgetAwareEntityMatching
           BRANCH_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
 
-          HF_TOKEN_CLEAN="$(printf '%s' "$HF_TOKEN" | tr -d '\r\n')"
-
-          # Use askpass to avoid putting credentials in git remote URL.
           cat > /tmp/git-askpass.sh <<'EOF'
           #!/usr/bin/env bash
           case "$1" in
-            *Username*) echo "$HF_USERNAME" ;;
-            *Password*) echo "$HF_TOKEN_CLEAN" ;;
+            *Username*) echo "__token__" ;;
+            *Password*) echo "$HF_TOKEN" ;;
             *) echo "" ;;
           esac
           EOF
