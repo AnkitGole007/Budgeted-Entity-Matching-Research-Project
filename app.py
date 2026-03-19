@@ -10,9 +10,6 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_sc
 # Add models directory to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'models'))
 
-# Hugging Face Spaces detection
-IS_HF_SPACES = bool(os.getenv("SPACE_ID"))
-
 from data_loader import load_dataframes, load_csv_from_zip
 from serialized_data_loader import load_serialized_from_upload
 from models.traditional import extract_traditional_features, TraditionalMatcher
@@ -567,11 +564,9 @@ def handle_login(username: str, password: str):
 # Build Gradio interface
 with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     gr.Markdown("# 💰 Budgeted Entity Matching Demo")
-    if IS_HF_SPACES:
-        gr.Markdown("🌐 Running on Hugging Face Spaces (public demo mode)")
     
     # Login Screen
-    with gr.Row(visible=not IS_HF_SPACES) as login_screen:
+    with gr.Row(visible=True) as login_screen:
         with gr.Column(scale=1):
             pass  # Empty column for spacing
         with gr.Column(scale=1):
@@ -600,7 +595,7 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             pass  # Empty column for spacing
     
     # Dashboard (initially hidden)
-    with gr.Tabs(visible=IS_HF_SPACES) as dashboard:
+    with gr.Tabs(visible=False) as dashboard:
         # ========== ADMIN TAB ==========
         with gr.Tab("👑 Dashboard"):
             # Role status banner
@@ -731,7 +726,7 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     current_data_format = gr.State(value="ZIP (CSV files)")
     
     # Store current user role
-    user_role = gr.State(value="user" if IS_HF_SPACES else "guest")
+    user_role = gr.State(value="guest")
     
     # Wire up login button with role-based updates
     login_button.click(
@@ -890,8 +885,4 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     )
 
 if __name__ == "__main__":
-    demo.launch(
-        server_name="0.0.0.0",
-        server_port=int(os.getenv("PORT", "7860")),
-        show_error=True,
-    )
+    demo.launch()
