@@ -66,7 +66,7 @@ def process_matching(
     n_plm: int,
     n_llm: int,
     data_format: str,
-    llm_model: str = "ollama-llama3.1:8b"
+    llm_model: str = "qwen2.5-1.5b"
 ) -> Tuple[str, str, str, str]:
     """
     Main processing pipeline for budgeted entity matching.
@@ -669,7 +669,7 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                     # LLM Model Selection (Generative GGUF LLMs — CPU only)
                     llm_model_choices = get_available_models() if LLM_AVAILABLE else []
                     if not llm_model_choices:
-                        llm_model_choices = ["qwen2.5-1.5b", "phi-3.5-mini"]
+                        llm_model_choices = ["qwen2.5-1.5b", "phi-3.5-mini", "jellyfish-8b-q4-k-m"]
 
                     # Status label
                     cpu_status = "✓ CPU-Only" if LLM_AVAILABLE else "⚠️ pip install llama-cpp-python huggingface_hub"
@@ -677,7 +677,7 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                         choices=llm_model_choices,
                         value="qwen2.5-1.5b" if "qwen2.5-1.5b" in llm_model_choices else llm_model_choices[0],
                         label=f"LLM Model (Generative GGUF) — {cpu_status}",
-                        info="Qwen2.5-1.5B (~1 GB) or Phi-3.5-mini (~2.4 GB). Downloaded automatically. No GPU needed."
+                        info="Qwen2.5-1.5B (~1 GB), Phi-3.5-mini (~2.4 GB), or JellyFish-8B Q4_K_M (~4.9 GB). Downloaded automatically."
                     )
 
                     with gr.Row():
