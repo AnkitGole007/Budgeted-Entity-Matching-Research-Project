@@ -18,6 +18,11 @@ Supported Models:
    - Outperforms Llama-3.1-8B on many reasoning benchmarks
    - ~10-20s per pair on CPU
 
+3. JellyFish-8B (Q4_K_M)
+    - 8B params, ~4.9GB on disk
+    - CC BY-NC 4.0 license
+    - Better quality than smaller models, slower on CPU
+
 Both models use a structured Yes/No prompt and return calibrated
 probabilities via logprob scoring (no GPU required).
 
@@ -127,6 +132,19 @@ LLM_MODELS: Dict[str, LLMModelConfig] = {
         yes_tokens=["Yes", "yes", "YES"],
         no_tokens=["No", "no", "NO"],
     ),
+    "jellyfish-8b-q4-k-m": LLMModelConfig(
+        name="jellyfish-8b-q4-k-m",
+        repo_id="mradermacher/Jellyfish-8B-GGUF",
+        filename="Jellyfish-8B.Q4_K_M.gguf",
+        params_millions=8000,
+        size_gb=4.92,
+        expected_f1=0.91,
+        description="JellyFish-8B (Q4_K_M) — Strong reasoning, ~4.9 GB, cc-by-nc-4.0",
+        license="cc-by-nc-4.0",
+        chat_format="llama-3",
+        yes_tokens=["Yes", "yes", "YES"],
+        no_tokens=["No", "no", "NO"],
+    ),
 }
 
 # ---------------------------------------------------------------------------
@@ -185,7 +203,7 @@ class LLMMatcher:
         Initialize the LLM matcher.
 
         Args:
-            model_name : "qwen2.5-1.5b" (default) or "phi-3.5-mini"
+            model_name : "qwen2.5-1.5b" (default), "phi-3.5-mini", or "jellyfish-8b-q4-k-m"
             threshold  : Yes-probability cutoff for a match decision
             n_ctx      : GGUF context window (512 is enough for one pair)
             n_threads  : CPU threads for llama.cpp  (None = use all cores)
@@ -212,7 +230,7 @@ class LLMMatcher:
         self.n_ctx = n_ctx
         self.n_threads = n_threads or max(1, os.cpu_count() or 4)
         self.calibrator = None
-        self.model: Optional[Llama] = None
+        self.model = None
 
         self._load_model()
         logger.info(f"LLM matcher ready: {self.config.name}  threshold={self.threshold}")
