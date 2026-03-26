@@ -36,19 +36,50 @@ except ImportError:
     check_hf_token = lambda: False
     print("Warning: LLM matcher not available. Install sentence-transformers to enable LLM tier.")
 
-# Default priors
-DEFAULT_PRIORS = {
-    "Traditional": {"cost": 1, "acc": 0.70},
-    "PLM": {"cost": 2, "acc": 0.80},
-    "LLM": {"cost": 3, "acc": 0.90},
-    "Human": {"cost": 5, "acc": 1.00}
-}
-
 # User credentials
 USERS = {
     "admin": {"password": "admin123", "role": "admin"},
     "user": {"password": "user123", "role": "user"},
 }
+
+# Persisted app settings (configured by admin)
+SETTINGS_PATH = os.path.join(os.path.dirname(__file__), "data", "app_settings.json")
+SETTINGS_KEYS = [
+    "trad_cost", "trad_acc",
+    "plm_cost", "plm_acc",
+    "llm_cost", "llm_acc",
+    "human_cost", "human_acc",
+]
+
+
+def load_app_settings() -> Dict[str, Any]:
+    """Load persisted model cost/accuracy settings from disk."""
+    default_settings = {key: None for key in SETTINGS_KEYS}
+    if not os.path.exists(SETTINGS_PATH):
+        return default_settings
+
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            return default_settings
+
+        for key in SETTINGS_KEYS:
+            default_settings[key] = loaded.get(key)
+        return default_settings
+    except Exception:
+        return default_settings
+
+
+def save_app_settings(settings: Dict[str, Any]) -> None:
+    """Save model cost/accuracy settings to disk."""
+    os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+    payload = {key: settings.get(key) for key in SETTINGS_KEYS}
+    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+
+APP_SETTINGS = load_app_settings()
 
 def authenticate_user(username: str, password: str) -> bool:
     """Authenticate user for Gradio."""
@@ -328,27 +359,7 @@ def process_matching(
                 'Predicted Matches': int(y_pred.sum()),
             }
 
-            # Confusion matrix
-            cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
-
-            # Per-tier metrics
-            tier_metrics = {}
-            for tier_name in ['Traditional', 'PLM', 'LLM']:
-                tier_mask = df.loc[processed_df.index, 'assigned_tier'].values == tier_name
-                if tier_mask.sum() > 0:
-                    t_true = y_true[tier_mask]
-                    t_pred = y_pred[tier_mask]
-                    tier_metrics[tier_name] = {
-                        'pairs': int(tier_mask.sum()),
-                        'accuracy': accuracy_score(t_true, t_pred),
-                        'f1': f1_score(t_true, t_pred, zero_division=0),
-                        'precision': precision_score(t_true, t_pred, zero_division=0),
-                        'recall': recall_score(t_true, t_pred, zero_division=0),
-                        'true_matches': int(t_true.sum()),
-                        'pred_matches': int(t_pred.sum()),
-                    }
-
-            metrics_table = _format_metrics_enhanced(metrics, cm, tier_metrics)
+            metrics_table = _format_metrics(metrics)
         else:
             if not has_labels:
                 metrics_table = "No labels provided - metrics unavailable"
@@ -412,6 +423,62 @@ Reasoning: ___________________________
         return error_msg, error_msg, error_msg, error_msg
 
 
+def run_matching_with_persisted_settings(
+    file,
+    budget: int,
+    trad_cost: float, trad_acc: float,
+    plm_cost: float, plm_acc: float,
+    llm_cost: float, llm_acc: float,
+    human_cost: float, human_acc: float,
+    tau_high: float, tau_low: float,
+    n_traditional: int,
+    n_plm: int,
+    n_llm: int,
+    data_format: str,
+    llm_model: str,
+    role: str,
+) -> Tuple[str, str, str, str]:
+    """Persist admin-configured settings, then execute matching."""
+    settings_payload = {
+        "trad_cost": trad_cost,
+        "trad_acc": trad_acc,
+        "plm_cost": plm_cost,
+        "plm_acc": plm_acc,
+        "llm_cost": llm_cost,
+        "llm_acc": llm_acc,
+        "human_cost": human_cost,
+        "human_acc": human_acc,
+    }
+
+    missing = [k for k, v in settings_payload.items() if v is None]
+    if missing:
+        msg = "❌ **Error**: Please set all Cost and Accuracy values before running matching."
+        return msg, msg, msg, msg
+
+    if role == "admin":
+        save_app_settings(settings_payload)
+
+    return process_matching(
+        file,
+        budget,
+        trad_cost,
+        trad_acc,
+        plm_cost,
+        plm_acc,
+        llm_cost,
+        llm_acc,
+        human_cost,
+        human_acc,
+        tau_high,
+        tau_low,
+        n_traditional,
+        n_plm,
+        n_llm,
+        data_format,
+        llm_model,
+    )
+
+
 def _format_triage_summary(results: Dict[str, Any]) -> str:
     """Format triage statistics as markdown."""
     total = results['total_pairs']
@@ -459,8 +526,7 @@ def _format_triage_summary(results: Dict[str, Any]) -> str:
 
 def _format_metrics(metrics: Dict[str, float]) -> str:
     """Format metrics as markdown table."""
-    table = "## Performance Metrics\n\n"
-    table += "| Metric | Value |\n"
+    table = "| Metric | Value |\n"
     table += "|--------|-------|\n"
 
     for key, value in metrics.items():
@@ -468,42 +534,6 @@ def _format_metrics(metrics: Dict[str, float]) -> str:
             table += f"| {key} | {value:.3f} |\n"
         else:
             table += f"| {key} | {value} |\n"
-
-    return table
-
-
-def _format_metrics_enhanced(metrics: Dict[str, float], cm: np.ndarray, tier_metrics: Dict) -> str:
-    """Format enhanced metrics with confusion matrix and per-tier breakdown."""
-    table = "## Performance Metrics\n\n"
-    table += "| Metric | Value |\n"
-    table += "|--------|-------|\n"
-
-    for key, value in metrics.items():
-        if isinstance(value, float):
-            table += f"| {key} | {value:.3f} |\n"
-        else:
-            table += f"| {key} | {value} |\n"
-
-    # Confusion matrix
-    if cm.shape == (2, 2):
-        tn, fp, fn, tp = cm.ravel()
-        table += "\n### Confusion Matrix\n\n"
-        table += "| | Predicted Non-Match | Predicted Match |\n"
-        table += "|---|---|---|\n"
-        table += f"| **Actual Non-Match** | {tn} (TN) | {fp} (FP) |\n"
-        table += f"| **Actual Match** | {fn} (FN) | {tp} (TP) |\n"
-
-    # Per-tier breakdown
-    if tier_metrics:
-        table += "\n### Per-Tier Breakdown\n\n"
-        table += "| Tier | Pairs | Accuracy | Precision | Recall | F1 | True+ | Pred+ |\n"
-        table += "|------|-------|----------|-----------|--------|-----|--------|--------|\n"
-        for tier_name, tm in tier_metrics.items():
-            table += (
-                f"| {tier_name} | {tm['pairs']} | {tm['accuracy']:.3f} | "
-                f"{tm['precision']:.3f} | {tm['recall']:.3f} | {tm['f1']:.3f} | "
-                f"{tm['true_matches']} | {tm['pred_matches']} |\n"
-            )
 
     return table
 
@@ -518,7 +548,7 @@ def handle_login(username: str, password: str):
         if is_admin:
             status_msg = "🔓 **Admin Access** - Full control over all settings"
         else:
-            status_msg = "🔒 **User Access** - Cost, Accuracy, and Threshold settings are read-only"
+            status_msg = "🔒 **User Access** - Cost and Accuracy settings are read-only; Thresholds are editable"
         
         return (
             gr.Row(visible=False),  # Hide login screen
@@ -526,19 +556,21 @@ def handle_login(username: str, password: str):
             f"✓ Welcome, **{username}** ({role})",  # Success message
             role,  # Store role in state
             status_msg,  # Role status banner
+            gr.Button(visible=is_admin),  # save_changes_btn visibility
+            "",  # save_status message
             # Cost inputs - editable for admin, read-only for user
             gr.Number(interactive=is_admin),  # trad_cost
             gr.Number(interactive=is_admin),  # plm_cost
             gr.Number(interactive=is_admin),  # llm_cost
             gr.Number(interactive=is_admin),  # human_cost
-            # Accuracy sliders - editable for admin, read-only for user
-            gr.Slider(interactive=is_admin),  # trad_acc
-            gr.Slider(interactive=is_admin),  # plm_acc
-            gr.Slider(interactive=is_admin),  # llm_acc
-            gr.Slider(interactive=is_admin),  # human_acc
-            # Threshold sliders - read-only for user
-            gr.Slider(interactive=is_admin),  # tau_high
-            gr.Slider(interactive=is_admin),  # tau_low
+            # Accuracy inputs - editable for admin, read-only for user
+            gr.Number(interactive=is_admin),  # trad_acc
+            gr.Number(interactive=is_admin),  # plm_acc
+            gr.Number(interactive=is_admin),  # llm_acc
+            gr.Number(interactive=is_admin),  # human_acc
+            # Threshold sliders - editable for all users
+            gr.Slider(interactive=True),  # tau_high
+            gr.Slider(interactive=True),  # tau_low
         )
     else:
         return (
@@ -547,23 +579,70 @@ def handle_login(username: str, password: str):
             "❌ Invalid username or password",  # Error message
             "guest",  # Default role
             "",  # Empty status message
+            gr.Button(visible=False),  # hide save_changes_btn
+            "",  # clear save_status
             # Keep current states (no changes)
             gr.Number(),  # trad_cost
             gr.Number(),  # plm_cost
             gr.Number(),  # llm_cost
             gr.Number(),  # human_cost
-            gr.Slider(),  # trad_acc
-            gr.Slider(),  # plm_acc
-            gr.Slider(),  # llm_acc
-            gr.Slider(),  # human_acc
+            gr.Number(),  # trad_acc
+            gr.Number(),  # plm_acc
+            gr.Number(),  # llm_acc
+            gr.Number(),  # human_acc
             gr.Slider(),  # tau_high
             gr.Slider(),  # tau_low
         )
 
 
+def handle_logout():
+    """Log out current user and return to login screen."""
+    return (
+        gr.Row(visible=True),   # Show login screen
+        gr.Tabs(visible=False), # Hide dashboard
+        "🔒 Logged out successfully",  # login message
+        "guest",  # reset role
+        "",  # clear role status
+        gr.Button(visible=False),  # hide save_changes_btn
+        "",  # clear save status
+        gr.Textbox(value=""),  # clear username
+        gr.Textbox(value=""),  # clear password
+    )
+
+
+def save_changes(
+    trad_cost: float, trad_acc: float,
+    plm_cost: float, plm_acc: float,
+    llm_cost: float, llm_acc: float,
+    human_cost: float, human_acc: float,
+    role: str,
+) -> str:
+    """Persist admin-updated model cost/accuracy values without running matching."""
+    if role != "admin":
+        return "❌ Only admin can save changes."
+
+    settings_payload = {
+        "trad_cost": trad_cost,
+        "trad_acc": trad_acc,
+        "plm_cost": plm_cost,
+        "plm_acc": plm_acc,
+        "llm_cost": llm_cost,
+        "llm_acc": llm_acc,
+        "human_cost": human_cost,
+        "human_acc": human_acc,
+    }
+
+    missing = [k for k, v in settings_payload.items() if v is None]
+    if missing:
+        return "❌ Please set all Cost and Accuracy values before saving."
+
+    save_app_settings(settings_payload)
+    return "✓ Changes saved successfully."
+
+
 # Build Gradio interface
-with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
-    gr.Markdown("# 💰 Budgeted Entity Matching Demo")
+with gr.Blocks(title="PRISEM Demo App") as demo:
+    gr.Markdown("# PRISEM Demo App")
     
     # Login Screen
     with gr.Row(visible=True) as login_screen:
@@ -598,8 +677,14 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
     with gr.Tabs(visible=False) as dashboard:
         # ========== ADMIN TAB ==========
         with gr.Tab("👑 Dashboard"):
-            # Role status banner
-            role_status = gr.Markdown("", visible=True)
+            with gr.Row():
+                with gr.Column(scale=3):
+                    role_status = gr.Markdown("", visible=True)
+                with gr.Column(scale=1, min_width=260):
+                    with gr.Row():
+                        save_changes_btn = gr.Button("💾 Save Changes", variant="secondary", visible=False)
+                        logout_btn = gr.Button("🚪 Logout", variant="secondary")
+                    save_status = gr.Markdown("", visible=True)
             
             with gr.Row():
                 with gr.Column(scale=1):
@@ -642,8 +727,8 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                     gr.Markdown("### 2️⃣ Budget & Priors")
                     budget_input = gr.Slider(
                         minimum=100,
-                        maximum=10000,
-                        value=2000,
+                        maximum=1000,
+                        value=1000,
                         step=100,
                         label="Total Budget"
                     )
@@ -652,19 +737,19 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                     gr.Markdown("_Enter number of pairs for each tier (must sum to total available pairs)_")
 
                     with gr.Row():
-                        trad_cost = gr.Number(value=1, label="Traditional Cost")
+                        trad_cost = gr.Number(value=APP_SETTINGS.get("trad_cost"), label="Traditional Cost")
                         n_traditional_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
-                        trad_acc = gr.Slider(0, 1, value=0.70, label="Traditional Accuracy")
+                        trad_acc = gr.Number(value=APP_SETTINGS.get("trad_acc"), minimum=0, maximum=1, label="Traditional Accuracy")
 
                     with gr.Row():
-                        plm_cost = gr.Number(value=2, label="PLM Cost")
+                        plm_cost = gr.Number(value=APP_SETTINGS.get("plm_cost"), label="PLM Cost")
                         n_plm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
-                        plm_acc = gr.Slider(0, 1, value=0.80, label="PLM Accuracy")
+                        plm_acc = gr.Number(value=APP_SETTINGS.get("plm_acc"), minimum=0, maximum=1, label="PLM Accuracy")
 
                     with gr.Row():
-                        llm_cost = gr.Number(value=3, label="LLM Cost")
+                        llm_cost = gr.Number(value=APP_SETTINGS.get("llm_cost"), label="LLM Cost")
                         n_llm_input = gr.Number(value=0, label="# Pairs", minimum=0, step=1, scale=0)
-                        llm_acc = gr.Slider(0, 1, value=0.94, label="LLM Accuracy")
+                        llm_acc = gr.Number(value=APP_SETTINGS.get("llm_acc"), minimum=0, maximum=1, label="LLM Accuracy")
                     
                     # LLM Model Selection (Generative GGUF LLMs — CPU only)
                     llm_model_choices = get_available_models() if LLM_AVAILABLE else []
@@ -681,9 +766,9 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
                     )
 
                     with gr.Row():
-                        human_cost = gr.Number(value=5, label="Human Cost")
+                        human_cost = gr.Number(value=APP_SETTINGS.get("human_cost"), label="Human Cost")
                         n_human_input = gr.Number(value=0, label="# Pairs (auto)", minimum=0, step=1, scale=0, interactive=False)
-                        human_acc = gr.Slider(0, 1, value=1.00, label="Human Accuracy")
+                        human_acc = gr.Number(value=APP_SETTINGS.get("human_acc"), minimum=0, maximum=1, label="Human Accuracy")
 
                     allocation_summary = gr.Markdown("**Allocation**: Enter pair counts after uploading data")
                     validation_status = gr.Markdown("")
@@ -734,13 +819,37 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
         inputs=[username_input, password_input],
         outputs=[
             login_screen, dashboard, login_message, user_role, role_status,
+            save_changes_btn, save_status,
             # Cost inputs
             trad_cost, plm_cost, llm_cost, human_cost,
-            # Accuracy sliders
+            # Accuracy inputs
             trad_acc, plm_acc, llm_acc, human_acc,
             # Threshold sliders
             tau_high, tau_low
         ]
+    )
+
+    # Wire up logout button
+    logout_btn.click(
+        fn=handle_logout,
+        outputs=[
+            login_screen, dashboard, login_message, user_role, role_status,
+            save_changes_btn, save_status,
+            username_input, password_input,
+        ],
+    )
+
+    # Wire up explicit save button for admin settings
+    save_changes_btn.click(
+        fn=save_changes,
+        inputs=[
+            trad_cost, trad_acc,
+            plm_cost, plm_acc,
+            llm_cost, llm_acc,
+            human_cost, human_acc,
+            user_role,
+        ],
+        outputs=[save_status],
     )
 
     # Helper function to update total pairs display
@@ -867,7 +976,7 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
 
     # Wire up the submit button
     submit_btn.click(
-        fn=process_matching,
+        fn=run_matching_with_persisted_settings,
         inputs=[
             current_file_input, budget_input,
             trad_cost, trad_acc,
@@ -879,7 +988,8 @@ with gr.Blocks(title="Budgeted Entity Matching Demo") as demo:
             n_plm_input,
             n_llm_input,
             current_data_format,
-            llm_model_select
+            llm_model_select,
+            user_role,
         ],
         outputs=[triage_output, metrics_output, escalated_output, prompts_output]
     )
